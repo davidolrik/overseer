@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -32,7 +33,7 @@ func TestVerifyConnection_Success(t *testing.T) {
 
 	r, w := io.Pipe()
 	result := make(chan error, 1)
-	go d.verifyConnection(r, "myhost", result)
+	go d.verifyConnection(r, "myhost", result, nil)
 
 	go writeLines(w,
 		"debug1: Authenticated to myhost ([1.2.3.4]:22).",
@@ -63,7 +64,7 @@ func TestVerifyConnection_PledgeNetwork(t *testing.T) {
 
 	r, w := io.Pipe()
 	result := make(chan error, 1)
-	go d.verifyConnection(r, "pledgehost", result)
+	go d.verifyConnection(r, "pledgehost", result, nil)
 
 	go writeLines(w,
 		"debug1: Authentication succeeded (publickey).",
@@ -86,7 +87,7 @@ func TestVerifyConnection_PermissionDenied(t *testing.T) {
 
 	r, w := io.Pipe()
 	result := make(chan error, 1)
-	go d.verifyConnection(r, "denied", result)
+	go d.verifyConnection(r, "denied", result, nil)
 
 	go writeLines(w,
 		"debug1: Trying private key: /home/user/.ssh/id_ed25519",
@@ -112,7 +113,7 @@ func TestVerifyConnection_ConnectionRefused(t *testing.T) {
 
 	r, w := io.Pipe()
 	result := make(chan error, 1)
-	go d.verifyConnection(r, "refused", result)
+	go d.verifyConnection(r, "refused", result, nil)
 
 	go writeLines(w,
 		"ssh: connect to host refused port 22: Connection refused",
@@ -137,7 +138,7 @@ func TestVerifyConnection_ConnectionTimeout(t *testing.T) {
 
 	r, w := io.Pipe()
 	result := make(chan error, 1)
-	go d.verifyConnection(r, "timeout", result)
+	go d.verifyConnection(r, "timeout", result, nil)
 
 	go writeLines(w,
 		"ssh: connect to host timeout port 22: Connection timed out",
@@ -162,7 +163,7 @@ func TestVerifyConnection_HostKeyFailed(t *testing.T) {
 
 	r, w := io.Pipe()
 	result := make(chan error, 1)
-	go d.verifyConnection(r, "hostkey", result)
+	go d.verifyConnection(r, "hostkey", result, nil)
 
 	go writeLines(w,
 		"@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@",
@@ -188,7 +189,7 @@ func TestVerifyConnection_PipeClosed(t *testing.T) {
 
 	r, w := io.Pipe()
 	result := make(chan error, 1)
-	go d.verifyConnection(r, "closed", result)
+	go d.verifyConnection(r, "closed", result, nil)
 
 	// Close the writer immediately — scanner.Scan() returns false
 	w.Close()
@@ -212,7 +213,7 @@ func TestVerifyConnection_ProxyHop(t *testing.T) {
 
 	r, w := io.Pipe()
 	result := make(chan error, 1)
-	go d.verifyConnection(r, "proxied", result)
+	go d.verifyConnection(r, "proxied", result, nil)
 
 	go writeLines(w,
 		"debug1: Authenticating to jump.example.com:2222 as 'admin'",
@@ -250,7 +251,7 @@ func runVerifyConnection(t *testing.T, alias string, lines ...string) Tunnel {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		d.verifyConnection(r, alias, result)
+		d.verifyConnection(r, alias, result, nil)
 	}()
 
 	go writeLines(w, lines...)
@@ -491,7 +492,7 @@ func TestVerifyConnection_PipeClosed_ReportsSSHOutput(t *testing.T) {
 
 	r, w := io.Pipe()
 	result := make(chan error, 1)
-	go d.verifyConnection(r, "reset", result)
+	go d.verifyConnection(r, "reset", result, nil)
 
 	go writeLines(w,
 		"debug1: Connecting to yoda.olrik.cloud [1.2.3.4] port 64242.",
@@ -529,7 +530,7 @@ func TestVerifyConnection_ResolveFailure_NamesHost(t *testing.T) {
 
 	r, w := io.Pipe()
 	result := make(chan error, 1)
-	go d.verifyConnection(r, "resolve", result)
+	go d.verifyConnection(r, "resolve", result, nil)
 
 	go writeLines(w,
 		"ssh: Could not resolve hostname yoda.olrik.cloud: nodename nor servname provided, or not known",
@@ -559,7 +560,7 @@ func TestVerifyConnection_SSHOutputIsBounded(t *testing.T) {
 
 	r, w := io.Pipe()
 	result := make(chan error, 1)
-	go d.verifyConnection(r, "chatty", result)
+	go d.verifyConnection(r, "chatty", result, nil)
 
 	lines := make([]string, 0, 8)
 	for i := 1; i <= 8; i++ {
@@ -580,5 +581,55 @@ func TestVerifyConnection_SSHOutputIsBounded(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for verifyConnection result")
+	}
+}
+
+func TestVerifyConnection_ForwardsSSHOutputUntilVerified(t *testing.T) {
+	quietLogger(t)
+	d := setupDaemonForVerify(t, "chatty")
+
+	var mu sync.Mutex
+	var seen []string
+	onLine := func(line string) {
+		mu.Lock()
+		defer mu.Unlock()
+		seen = append(seen, line)
+	}
+
+	r, w := io.Pipe()
+	result := make(chan error, 1)
+	go d.verifyConnection(r, "chatty", result, onLine)
+
+	afterVerified := make(chan struct{})
+	go func() {
+		fmt.Fprintln(w, "debug1: Connecting to chatty port 22.")
+		fmt.Fprintln(w, "debug1: Authenticated to chatty ([1.2.3.4]:22).")
+		fmt.Fprintln(w, "debug1: Entering interactive session.")
+		<-afterVerified
+		// ssh keeps talking after the tunnel is up; the client has gone by then
+		fmt.Fprintln(w, "debug1: channel 0: new [client-session]")
+		w.Close()
+	}()
+
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("expected nil error, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for verifyConnection result")
+	}
+	close(afterVerified)
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{
+		"debug1: Connecting to chatty port 22.",
+		"debug1: Authenticated to chatty ([1.2.3.4]:22).",
+		"debug1: Entering interactive session.",
+	}
+	if strings.Join(seen, "\n") != strings.Join(want, "\n") {
+		t.Errorf("expected every line up to and including the one that verified the tunnel, and nothing after\n got: %q\nwant: %q", seen, want)
 	}
 }

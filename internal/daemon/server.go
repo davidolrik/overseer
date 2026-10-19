@@ -976,9 +976,17 @@ func (d *Daemon) startTunnelStreaming(alias string, cliEnv map[string]string, st
 	// We cannot use defer because the function continues executing after this unlock.
 	d.mu.Unlock()
 
-	// Wait for connection verification (indefinitely until success or failure)
+	// Wait for connection verification (indefinitely until success or failure).
+	// A streaming client gets ssh's own progress meanwhile; the automatic
+	// path has nobody watching, and the daemon log carries those lines anyway.
+	var onSSHLine func(string)
+	if stream != nil {
+		onSSHLine = func(line string) {
+			sendMessage("[ssh] "+line, "DEBUG")
+		}
+	}
 	connectionResult := make(chan error, 1)
-	go d.verifyConnection(stderrPipe, alias, connectionResult)
+	go d.verifyConnection(stderrPipe, alias, connectionResult, onSSHLine)
 
 	// Wait for either success or failure - no timeout
 	err = <-connectionResult
@@ -1448,7 +1456,7 @@ func (d *Daemon) monitorTunnel(alias string) {
 
 		// Wait for connection verification
 		connectionResult := make(chan error, 1)
-		go d.verifyConnection(stderrPipe, alias, connectionResult)
+		go d.verifyConnection(stderrPipe, alias, connectionResult, nil)
 
 		err = <-connectionResult
 		if err != nil {
@@ -1764,7 +1772,12 @@ func (t sshOutputTail) explain(reason string) error {
 	return fmt.Errorf("%s (ssh: %s)", reason, strings.Join(t, " | "))
 }
 
-func (d *Daemon) verifyConnection(stderr io.ReadCloser, alias string, result chan<- error) {
+// verifyConnection reads ssh's stderr until the tunnel is up or ssh has
+// failed, and reports which on result. onLine, if set, receives every line
+// up to and including the one that settles it, so a client waiting on the
+// connect can watch ssh work instead of a silent pause; nothing is forwarded
+// after that, since the client has moved on by then.
+func (d *Daemon) verifyConnection(stderr io.ReadCloser, alias string, result chan<- error, onLine func(string)) {
 	// Keep ssh's own words so a failure can say what ssh said, not just that
 	// it died. Without this the only trace of a failed connect is a debug
 	// line in the daemon's stderr, which is gone by the time anyone looks.
@@ -1792,6 +1805,9 @@ func (d *Daemon) verifyConnection(stderr io.ReadCloser, alias string, result cha
 		line := scanner.Text()
 		slog.Debug(fmt.Sprintf("[%s] SSH: %s", alias, line))
 		tail.add(line)
+		if onLine != nil && !verified {
+			onLine(line)
+		}
 
 		// Track "Authenticating to host:port as 'user'" — gives us host:port for proxy
 		// hops where "Authenticated to" only says "(via proxy)" without IP:port.

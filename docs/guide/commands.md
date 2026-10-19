@@ -53,6 +53,8 @@ Connects to an SSH host by its alias (as defined in `~/.ssh/config`). The daemon
 
 If the daemon has to be started for this command, `connect` waits for the network context (public IP) to be discovered before opening the tunnel — printing `Waiting for network context...` — so `Match` rules in your SSH config that depend on `OVERSEER_PUBLIC_IP`/location resolve correctly. It proceeds anyway after a short timeout if discovery is slow.
 
+While companion scripts start, `connect` reports each one's progress. Add `-v` to also see every line the scripts print while they are being waited on — the quickest way to find out what a companion that never becomes ready is stuck on, such as an unanswered prompt. Prompts are shown even when they end without a newline. The same `-v` shows ssh's own verbose output, prefixed `[ssh]`, from the moment ssh starts until the tunnel is verified.
+
 | Flag                  | Description                                              |
 | --------------------- | -------------------------------------------------------- |
 | `-E, --env KEY=VALUE` | Set environment variable on the SSH process (repeatable) |
