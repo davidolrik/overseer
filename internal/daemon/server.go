@@ -3,6 +3,7 @@ package daemon
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -47,9 +48,11 @@ type Daemon struct {
 
 	// Test seams for the public-IP readiness gate. ipReady overrides
 	// isPublicIPKnown when set; publicIPWaitTimeout overrides the default
-	// wait when non-zero.
+	// wait when non-zero; publicIPLastSwitch overrides the orchestrator's
+	// last-switch time when set.
 	ipReady             func() bool
 	publicIPWaitTimeout time.Duration
+	publicIPLastSwitch  func() time.Time
 }
 
 type TunnelState string
@@ -1046,8 +1049,10 @@ func (d *Daemon) startTunnel(alias string, env map[string]string) Response {
 
 // defaultPublicIPWaitTimeout bounds how long a manual connect waits for the
 // public IP to be discovered before proceeding with whatever network state is
-// known.
-const defaultPublicIPWaitTimeout = 10 * time.Second
+// known. The address must be seen in two consecutive probe readings, and a
+// probe cycle can take up to ~10s when a service is slow to answer, so this
+// allows for two full cycles.
+const defaultPublicIPWaitTimeout = 20 * time.Second
 
 // isPublicIPReady reports whether the public IP is known, honouring the
 // ipReady test seam when set.
@@ -1089,14 +1094,19 @@ func (d *Daemon) waitForPublicIPWith(ready func() bool, timeout, interval time.D
 	slog.Warn("Timed out waiting for public IP, proceeding with current network state")
 }
 
-// isPublicIPKnown returns true if the public IPv4 has been determined
-// and written to the env file. We check the last-written value rather than
+// isPublicIPKnown returns true if the public IPv4 has been determined, has
+// settled (seen in consecutive probe readings, so a flapping uplink cannot
+// hand the SSH Match rules an address that is gone a moment later) and has
+// been written to the env file. We check the last-written value rather than
 // in-memory state to avoid a race where the state manager has the real IP
 // but the effects processor hasn't written it to the env file yet.
 func (d *Daemon) isPublicIPKnown() bool {
 	orch := GetStateOrchestrator()
 	if orch == nil {
 		return true // no orchestrator = no env file dependency
+	}
+	if !orch.PublicIPv4Settled() {
+		return false
 	}
 	if !orch.HasEnvWriters() {
 		// No env file dependency, check in-memory state
@@ -1109,16 +1119,47 @@ func (d *Daemon) isPublicIPKnown() bool {
 	return ip != "" && ip != "0.0.0.0" && ip != "169.254.0.0"
 }
 
-// startTunnelWhenIPReady waits for the public IP to be determined,
-// then starts the tunnel. This avoids starting tunnels before the env
-// file has OVERSEER_PUBLIC_IP populated (SSH config depends on it).
+// autoConnectSettlePeriod is how long the public IP must have gone without
+// switching straight from one usable address to another before an automatic
+// connect goes ahead. A flapping uplink switches every few seconds and never
+// reaches it; an ordinary network change passes through offline and is not a
+// switch at all, so it connects as soon as the address is known.
+const autoConnectSettlePeriod = 30 * time.Second
+
+// isPublicIPStable reports whether an automatic connect may go ahead: the
+// public IP is known (see isPublicIPKnown) and has not switched between
+// usable addresses within autoConnectSettlePeriod. Manual connects do not
+// use this; they get the bounded wait in waitForPublicIP so the user can
+// always force an attempt.
+func (d *Daemon) isPublicIPStable() bool {
+	if !d.isPublicIPReady() {
+		return false
+	}
+	var lastSwitch time.Time
+	if d.publicIPLastSwitch != nil {
+		lastSwitch = d.publicIPLastSwitch()
+	} else if orch := GetStateOrchestrator(); orch != nil {
+		lastSwitch = orch.PublicIPv4LastSwitch()
+	}
+	return lastSwitch.IsZero() || time.Since(lastSwitch) >= autoConnectSettlePeriod
+}
+
+// deferredConnectPollInterval is how often a deferred automatic connect
+// re-checks whether the public IP has become stable.
+const deferredConnectPollInterval = time.Second
+
+// startTunnelWhenIPReady waits for the public IP to be stable, then starts the
+// tunnel. This avoids starting tunnels before the env file has
+// OVERSEER_PUBLIC_IP populated (SSH config depends on it), and sits out a
+// flapping uplink instead of burning a slow, doomed ssh attempt on every flip.
+// There is deliberately no timeout: the wait ends when the address settles,
+// when the tunnel appears by another path, when the context that asked for
+// the connect has moved on (that change has its own handler), or when the
+// daemon stops.
 func (d *Daemon) startTunnelWhenIPReady(alias, ctx string) {
-	slog.Info("Deferring tunnel until public IP is known", "alias", alias, "context", ctx)
+	slog.Info("Deferring tunnel until public IP is stable", "alias", alias, "context", ctx)
 
-	deadline := time.Now().Add(defaultPublicIPWaitTimeout)
-	for time.Now().Before(deadline) {
-		time.Sleep(200 * time.Millisecond)
-
+	for {
 		// Abort if tunnel was started/stopped by another path while we waited
 		d.mu.Lock()
 		_, exists := d.tunnels[alias]
@@ -1129,8 +1170,14 @@ func (d *Daemon) startTunnelWhenIPReady(alias, ctx string) {
 			return
 		}
 
-		if d.isPublicIPKnown() {
-			slog.Info("Public IP now known, starting deferred tunnel", "alias", alias)
+		if current, _ := d.getContextStatusNew(); current != ctx {
+			slog.Info("Context changed while waiting for IP, aborting deferred connect",
+				"alias", alias, "requested_by", ctx, "current", current)
+			return
+		}
+
+		if d.isPublicIPStable() {
+			slog.Info("Public IP now stable, starting deferred tunnel", "alias", alias)
 			resp := d.startTunnel(alias, nil)
 			for _, msg := range resp.Messages {
 				if msg.Status == "ERROR" {
@@ -1140,15 +1187,12 @@ func (d *Daemon) startTunnelWhenIPReady(alias, ctx string) {
 			}
 			return
 		}
-	}
 
-	slog.Warn("Timed out waiting for public IP, starting tunnel with current state",
-		"alias", alias)
-	resp := d.startTunnel(alias, nil)
-	for _, msg := range resp.Messages {
-		if msg.Status == "ERROR" {
-			slog.Error("Deferred tunnel (timeout) failed to start",
-				"alias", alias, "error", msg.Message)
+		select {
+		case <-d.ctx.Done():
+			slog.Debug("Daemon stopping, aborting deferred connect", "alias", alias)
+			return
+		case <-time.After(deferredConnectPollInterval):
 		}
 	}
 }
@@ -1679,11 +1723,42 @@ func parseAuthMethod(line string) string {
 	return matches[2]
 }
 
+// sshOutputTailLines is how many of ssh's own stderr lines (its messages, not
+// the -v debug trace) are kept to explain a failed connect.
+const sshOutputTailLines = 5
+
+// sshOutputTail remembers the last few lines ssh printed on its own behalf,
+// such as "Could not resolve hostname" or "Connection reset by peer".
+type sshOutputTail []string
+
+func (t *sshOutputTail) add(line string) {
+	if line == "" || strings.HasPrefix(line, "debug") {
+		return
+	}
+	*t = append(*t, line)
+	if len(*t) > sshOutputTailLines {
+		*t = (*t)[len(*t)-sshOutputTailLines:]
+	}
+}
+
+// explain returns reason, followed by what ssh said if it said anything.
+func (t sshOutputTail) explain(reason string) error {
+	if len(t) == 0 {
+		return errors.New(reason)
+	}
+	return fmt.Errorf("%s (ssh: %s)", reason, strings.Join(t, " | "))
+}
+
 func (d *Daemon) verifyConnection(stderr io.ReadCloser, alias string, result chan<- error) {
+	// Keep ssh's own words so a failure can say what ssh said, not just that
+	// it died. Without this the only trace of a failed connect is a debug
+	// line in the daemon's stderr, which is gone by the time anyone looks.
+	var tail sshOutputTail
+
 	defer func() {
 		// Ensure we always send a result, even if we exit unexpectedly
 		select {
-		case result <- fmt.Errorf("SSH process terminated unexpectedly"):
+		case result <- tail.explain("SSH process terminated unexpectedly"):
 		default:
 			// Channel already has a value, nothing to do
 		}
@@ -1701,6 +1776,7 @@ func (d *Daemon) verifyConnection(stderr io.ReadCloser, alias string, result cha
 	for scanner.Scan() {
 		line := scanner.Text()
 		slog.Debug(fmt.Sprintf("[%s] SSH: %s", alias, line))
+		tail.add(line)
 
 		// Track "Authenticating to host:port as 'user'" — gives us host:port for proxy
 		// hops where "Authenticated to" only says "(via proxy)" without IP:port.
@@ -1810,31 +1886,31 @@ func (d *Daemon) verifyConnection(stderr io.ReadCloser, alias string, result cha
 
 		// Look for failure indicators
 		if strings.Contains(line, "Permission denied") {
-			result <- fmt.Errorf("authentication failed")
+			result <- tail.explain("authentication failed")
 			return
 		}
 		if strings.Contains(line, "Connection refused") {
-			result <- fmt.Errorf("connection refused")
+			result <- tail.explain("connection refused")
 			return
 		}
 		if strings.Contains(line, "No route to host") {
-			result <- fmt.Errorf("no route to host")
+			result <- tail.explain("no route to host")
 			return
 		}
 		if strings.Contains(line, "Connection timed out") {
-			result <- fmt.Errorf("connection timed out")
+			result <- tail.explain("connection timed out")
 			return
 		}
 		if strings.Contains(line, "Could not resolve hostname") {
-			result <- fmt.Errorf("could not resolve hostname")
+			result <- tail.explain("could not resolve hostname")
 			return
 		}
 		if strings.Contains(line, "Host key verification failed") {
-			result <- fmt.Errorf("host key verification failed")
+			result <- tail.explain("host key verification failed")
 			return
 		}
 		if strings.Contains(line, "Too many authentication failures") {
-			result <- fmt.Errorf("too many authentication failures")
+			result <- tail.explain("too many authentication failures")
 			return
 		}
 	}

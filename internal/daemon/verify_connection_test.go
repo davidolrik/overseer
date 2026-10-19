@@ -481,3 +481,104 @@ func TestVerifyConnection_MasterServingClientIsNotAHop(t *testing.T) {
 
 	wantHopAuths(t, tunnel, []HopAuth{{Identity: "/Users/djo/.ssh/jump_key", Method: "publickey"}})
 }
+
+// When ssh dies without printing a line we recognise, the error must carry
+// what ssh itself said (minus the -v debug trace), so the failure recorded in
+// the database and shown to the user explains itself.
+func TestVerifyConnection_PipeClosed_ReportsSSHOutput(t *testing.T) {
+	quietLogger(t)
+	d := setupDaemonForVerify(t, "reset")
+
+	r, w := io.Pipe()
+	result := make(chan error, 1)
+	go d.verifyConnection(r, "reset", result)
+
+	go writeLines(w,
+		"debug1: Connecting to yoda.olrik.cloud [1.2.3.4] port 64242.",
+		"debug1: Connection established.",
+		"kex_exchange_identification: read: Connection reset by peer",
+		"Connection reset by 1.2.3.4 port 64242",
+	)
+
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "SSH process terminated unexpectedly") {
+			t.Errorf("expected generic reason in %q", msg)
+		}
+		if !strings.Contains(msg, "kex_exchange_identification: read: Connection reset by peer") ||
+			!strings.Contains(msg, "Connection reset by 1.2.3.4 port 64242") {
+			t.Errorf("expected ssh's own output in %q", msg)
+		}
+		if strings.Contains(msg, "debug1") {
+			t.Errorf("expected debug trace to be left out of %q", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for verifyConnection result")
+	}
+}
+
+// A recognised failure keeps its short reason but also carries ssh's line,
+// which names the host that was tried: that reveals which Match rule won.
+func TestVerifyConnection_ResolveFailure_NamesHost(t *testing.T) {
+	quietLogger(t)
+	d := setupDaemonForVerify(t, "resolve")
+
+	r, w := io.Pipe()
+	result := make(chan error, 1)
+	go d.verifyConnection(r, "resolve", result)
+
+	go writeLines(w,
+		"ssh: Could not resolve hostname yoda.olrik.cloud: nodename nor servname provided, or not known",
+	)
+
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if !strings.Contains(err.Error(), "could not resolve hostname") {
+			t.Errorf("expected 'could not resolve hostname' in %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "yoda.olrik.cloud") {
+			t.Errorf("expected the hostname ssh tried in %q", err.Error())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for verifyConnection result")
+	}
+}
+
+// Only the last few lines are kept, so a chatty failure cannot bloat the
+// database row or the user's terminal.
+func TestVerifyConnection_SSHOutputIsBounded(t *testing.T) {
+	quietLogger(t)
+	d := setupDaemonForVerify(t, "chatty")
+
+	r, w := io.Pipe()
+	result := make(chan error, 1)
+	go d.verifyConnection(r, "chatty", result)
+
+	lines := make([]string, 0, 8)
+	for i := 1; i <= 8; i++ {
+		lines = append(lines, fmt.Sprintf("noise line %d", i))
+	}
+	go writeLines(w, lines...)
+
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if strings.Contains(err.Error(), "noise line 1 ") || strings.Contains(err.Error(), "noise line 3") {
+			t.Errorf("expected only the trailing lines to be kept, got %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "noise line 8") {
+			t.Errorf("expected the last line to be kept, got %q", err.Error())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for verifyConnection result")
+	}
+}

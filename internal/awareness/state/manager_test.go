@@ -896,3 +896,132 @@ func TestStateManager_TransitionsChannelFull(t *testing.T) {
 		t.Fatal("expected at least one transition")
 	}
 }
+
+// waitForReadings polls until the manager reports want consecutive public
+// IPv4 readings. Identical readings produce no transition, so there is
+// nothing else to wait on.
+func waitForReadings(t *testing.T, m *StateManager, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if m.ConsecutivePublicIPv4Readings() == want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("expected %d consecutive public_ipv4 readings, got %d", want, m.ConsecutivePublicIPv4Readings())
+}
+
+func TestStateManager_ConsecutivePublicIPv4Readings(t *testing.T) {
+	m := NewStateManager(ManagerConfig{
+		Logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})),
+	})
+	m.Start()
+	defer m.Stop()
+
+	if got := m.ConsecutivePublicIPv4Readings(); got != 0 {
+		t.Fatalf("expected 0 readings before any arrive, got %d", got)
+	}
+
+	reading := func(ip string) SensorReading {
+		return SensorReading{Sensor: "public_ipv4", Timestamp: time.Now(), IP: net.ParseIP(ip), Value: ip}
+	}
+
+	m.Readings() <- reading("1.2.3.4")
+	waitForReadings(t, m, 1)
+
+	m.Readings() <- reading("1.2.3.4")
+	waitForReadings(t, m, 2)
+
+	m.Readings() <- reading("1.2.3.4")
+	waitForReadings(t, m, 3)
+
+	// A different address starts the count over
+	m.Readings() <- reading("5.6.7.8")
+	waitForReadings(t, m, 1)
+
+	// Other sensors do not affect the count
+	online := true
+	m.Readings() <- SensorReading{Sensor: "tcp", Timestamp: time.Now(), Online: &online}
+	m.Readings() <- SensorReading{Sensor: "public_ipv6", Timestamp: time.Now(), IP: net.ParseIP("2001:db8::")}
+	m.Readings() <- reading("5.6.7.8")
+	waitForReadings(t, m, 2)
+}
+
+func TestStateManager_RestoreSensorCache_CountsAsOneReading(t *testing.T) {
+	m := NewStateManager(ManagerConfig{
+		Logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})),
+	})
+	m.RestoreSensorCache([]SensorCacheEntry{
+		{Sensor: "public_ipv4", Timestamp: time.Now().Format(time.RFC3339Nano), IP: "1.2.3.4", Value: "1.2.3.4"},
+	})
+	if got := m.ConsecutivePublicIPv4Readings(); got != 1 {
+		t.Errorf("expected a restored address to count as one reading, got %d", got)
+	}
+}
+
+// waitForSwitch polls until the manager reports a last-switch time that is
+// (or is not) zero, since a repeated reading produces no transition to wait on.
+func waitForSwitch(t *testing.T, m *StateManager, wantZero bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if m.PublicIPv4LastSwitch().IsZero() == wantZero {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("expected last switch zero=%v, got %v", wantZero, m.PublicIPv4LastSwitch())
+}
+
+// A "switch" is a change straight from one usable public address to another,
+// the signature of a flapping uplink. Coming from nothing, from offline or
+// from an error is not a switch: that is how every normal network change looks.
+func TestStateManager_PublicIPv4LastSwitch(t *testing.T) {
+	m := NewStateManager(ManagerConfig{
+		Logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})),
+	})
+	m.Start()
+	defer m.Stop()
+
+	reading := func(ip string) SensorReading {
+		return SensorReading{Sensor: "public_ipv4", Timestamp: time.Now(), IP: net.ParseIP(ip), Value: ip}
+	}
+
+	if !m.PublicIPv4LastSwitch().IsZero() {
+		t.Fatal("expected no switch before any reading")
+	}
+
+	// First address, repeated, lost, regained: never a switch
+	m.Readings() <- reading("1.2.3.4")
+	waitForReadings(t, m, 1)
+	m.Readings() <- reading("1.2.3.4")
+	waitForReadings(t, m, 2)
+	m.Readings() <- reading("169.254.0.0")
+	waitForReadings(t, m, 1)
+	m.Readings() <- reading("1.2.3.4")
+	waitForReadings(t, m, 1)
+	m.Readings() <- SensorReading{Sensor: "public_ipv4", Timestamp: time.Now(), Error: errors.New("probe failed")}
+	waitForReadings(t, m, 1)
+	m.Readings() <- reading("1.2.3.4")
+	waitForReadings(t, m, 1)
+	if !m.PublicIPv4LastSwitch().IsZero() {
+		t.Errorf("expected no switch after offline/error gaps, got %v", m.PublicIPv4LastSwitch())
+	}
+
+	// Straight from one usable address to another: a switch
+	before := time.Now()
+	m.Readings() <- reading("5.6.7.8")
+	waitForSwitch(t, m, false)
+	switched := m.PublicIPv4LastSwitch()
+	if switched.Before(before) {
+		t.Errorf("expected switch time at or after %v, got %v", before, switched)
+	}
+
+	// Repeating the new address does not move the switch time
+	m.Readings() <- reading("5.6.7.8")
+	waitForReadings(t, m, 2)
+	if got := m.PublicIPv4LastSwitch(); !got.Equal(switched) {
+		t.Errorf("expected switch time unchanged by a repeat, got %v", got)
+	}
+}

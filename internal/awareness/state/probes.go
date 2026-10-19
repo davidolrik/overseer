@@ -164,7 +164,8 @@ type IPProbe struct {
 	// This avoids noise from privacy extension address rotation
 	prefixBits int
 
-	// Hysteresis for DNS fallback (DNS is less reliable than HTTP)
+	// Hysteresis: a changed address (or a lost one) must be observed in
+	// stabilityCount consecutive checks before it replaces lastStableIP.
 	mu             sync.Mutex
 	lastStableIP   string
 	pendingIP      string
@@ -293,8 +294,12 @@ func (p *IPProbe) normalizeToPrefix(ipStr string) string {
 	return network.String()
 }
 
-// checkHTTP queries HTTP "what's my IP" services and returns consensus IP.
-// Queries all services in parallel and returns the IP that 2+ services agree on.
+// checkHTTP queries HTTP "what's my IP" services and returns the consensus IP.
+// Queries all services in parallel and returns the IP a majority of the
+// replies agree on. Returns "" when the vote is split or too thin, so a
+// network that genuinely hands out different addresses per connection (a
+// multi-WAN router, a carrier-grade NAT with several egress pools) reads as
+// "unknown" rather than as a different address on every check.
 func (p *IPProbe) checkHTTP(ctx context.Context) string {
 	if len(p.httpURLs) == 0 {
 		return ""
@@ -380,19 +385,22 @@ func (p *IPProbe) checkHTTP(ctx context.Context) string {
 		}(url)
 	}
 
-	// Collect results until we have consensus (2+ agree)
+	// Collect replies until every service has answered or the window closes.
+	// An address already backed by an absolute majority of all services
+	// cannot be overturned by the remaining replies, so return it early.
 	votes := make(map[string]int)
 	timeout := time.After(6 * time.Second)
 	received := 0
+	valid := 0
 collect:
 	for received < len(p.httpURLs) {
 		select {
 		case r := <-results:
 			received++
 			if r.ip != "" {
+				valid++
 				votes[r.ip]++
-				// Return early once we have consensus
-				if votes[r.ip] >= 2 {
+				if votes[r.ip]*2 > len(p.httpURLs) {
 					p.logger.Debug("HTTP IP consensus reached", "ip", r.ip, "votes", votes[r.ip])
 					return r.ip
 				}
@@ -404,7 +412,20 @@ collect:
 		}
 	}
 
-	// No consensus reached
+	// Accept the leading address only when it is a strict majority of the
+	// valid replies and backed by at least two services. A tie or a lone
+	// reply is reported as unknown so the caller keeps its last stable value.
+	bestIP, bestVotes := "", 0
+	for ip, v := range votes {
+		if v > bestVotes {
+			bestIP, bestVotes = ip, v
+		}
+	}
+	if bestVotes >= 2 && bestVotes*2 > valid {
+		p.logger.Debug("HTTP IP majority reached", "ip", bestIP, "votes", bestVotes, "valid", valid)
+		return bestIP
+	}
+
 	if len(votes) > 0 {
 		p.logger.Debug("HTTP IP detection failed to reach consensus", "votes", votes)
 	}
@@ -526,8 +547,13 @@ func (p *IPProbe) queryResolver(ctx context.Context, r IPResolver) string {
 	}
 }
 
-// applyHysteresis applies hysteresis to DNS results to prevent flapping.
-// Requires N consecutive identical readings before accepting a change.
+// applyHysteresis filters detected addresses to prevent flapping. A change
+// away from the stable address is accepted only after stabilityCount
+// consecutive identical readings; until then the stable address is returned.
+// newIP may be "" (nothing detected this check), which is treated like any
+// other candidate: one failed check is held over, repeated failure is accepted
+// and surfaces as the offline address. The first address seen after start,
+// Reset or a loss is accepted immediately.
 func (p *IPProbe) applyHysteresis(newIP string) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -552,7 +578,7 @@ func (p *IPProbe) applyHysteresis(newIP string) string {
 		p.pendingCount++
 		if p.pendingCount >= p.stabilityCount {
 			// Stable enough - accept the change
-			p.logger.Debug("DNS IP change accepted after hysteresis",
+			p.logger.Debug("IP change accepted after hysteresis",
 				"old", p.lastStableIP, "new", newIP, "count", p.pendingCount)
 			p.lastStableIP = newIP
 			p.pendingIP = ""
@@ -560,7 +586,7 @@ func (p *IPProbe) applyHysteresis(newIP string) string {
 			return newIP
 		}
 		// Not stable enough yet
-		p.logger.Debug("DNS IP pending hysteresis",
+		p.logger.Debug("IP change pending hysteresis",
 			"stable", p.lastStableIP, "pending", p.pendingIP, "count", p.pendingCount)
 		return p.lastStableIP
 	}
@@ -569,6 +595,17 @@ func (p *IPProbe) applyHysteresis(newIP string) string {
 	p.pendingIP = newIP
 	p.pendingCount = 1
 	return p.lastStableIP
+}
+
+// Reset forgets the stable address so the next detected address is accepted
+// immediately. Used when the network is known to have changed underneath us
+// (system sleep), where holding the old address over would be misleading.
+func (p *IPProbe) Reset() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lastStableIP = ""
+	p.pendingIP = ""
+	p.pendingCount = 0
 }
 
 func (p *IPProbe) Check(ctx context.Context) SensorReading {
@@ -582,10 +619,13 @@ func (p *IPProbe) Check(ctx context.Context) SensorReading {
 	if detectedIP == "" {
 		// Fall back to DNS if HTTP failed (e.g., DNS resolution broken)
 		p.logger.Debug("HTTP IP detection failed, trying DNS fallback", "sensor", p.name)
-		dnsIP := p.checkDNS(ctx)
-		// Apply hysteresis only to DNS results (less reliable)
-		detectedIP = p.applyHysteresis(dnsIP)
+		detectedIP = p.checkDNS(ctx)
 	}
+
+	// Every result goes through hysteresis, so a single odd check (HTTP or
+	// DNS) cannot flip the address, and the stable address always reflects
+	// what was most recently confirmed rather than what the fallback last saw.
+	detectedIP = p.applyHysteresis(detectedIP)
 
 	// Normalize to prefix if configured (e.g., /64 for IPv6)
 	if detectedIP != "" && p.prefixBits > 0 {

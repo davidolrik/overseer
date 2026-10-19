@@ -169,7 +169,7 @@ Overseer detects your network environment through sensors:
 
 | Sensor        | Type    | Description                                          |
 | ------------- | ------- | ---------------------------------------------------- |
-| `public_ipv4` | string  | Public IPv4 address (detected via DNS consensus)     |
+| `public_ipv4` | string  | Public IPv4 address (HTTP/DNS majority consensus)    |
 | `public_ipv6` | string  | Public IPv6 /64 prefix (privacy extensions ignored)  |
 | `local_ipv4`  | string  | Local LAN IPv4 address                               |
 | `online`      | boolean | Network connectivity (TCP probe to well-known hosts) |

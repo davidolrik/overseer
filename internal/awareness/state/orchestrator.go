@@ -172,7 +172,11 @@ func NewOrchestrator(config OrchestratorConfig) *Orchestrator {
 		if config.DatabaseLogger != nil {
 			config.DatabaseLogger.LogSensorChange("system_power", "string", "awake", "sleeping")
 		}
-		// Clear public IP so stale address doesn't bleed into next session
+		// Clear public IP so stale address doesn't bleed into next session,
+		// and forget the probes' stable address so the first check after
+		// wake is accepted as-is instead of being held back by hysteresis.
+		o.ipv4Probe.Reset()
+		o.ipv6Probe.Reset()
 		linkLocal := net.ParseIP("169.254.0.0")
 		select {
 		case readings <- SensorReading{
@@ -496,6 +500,23 @@ func (o *Orchestrator) GetCurrentRule() *Rule {
 // Returns "" if no write has occurred yet.
 func (o *Orchestrator) LastWrittenPublicIPv4() string {
 	return o.effects.LastWrittenPublicIPv4()
+}
+
+// publicIPSettleReadings is how many consecutive identical public IPv4
+// readings are required before the address counts as settled.
+const publicIPSettleReadings = 2
+
+// PublicIPv4Settled reports whether the current public IPv4 has been confirmed
+// by consecutive probe readings, rather than by a single reading that a
+// flapping uplink may contradict on the next check.
+func (o *Orchestrator) PublicIPv4Settled() bool {
+	return o.manager.ConsecutivePublicIPv4Readings() >= publicIPSettleReadings
+}
+
+// PublicIPv4LastSwitch returns when the public IPv4 last changed straight from
+// one usable address to another. Zero if it never has.
+func (o *Orchestrator) PublicIPv4LastSwitch() time.Time {
+	return o.manager.PublicIPv4LastSwitch()
 }
 
 // HasEnvWriters returns true if any env file writers are configured.

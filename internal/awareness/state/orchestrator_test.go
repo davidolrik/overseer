@@ -533,3 +533,71 @@ func TestOrchestrator_Reload_AppliesNewLocation(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// Sleep must forget the probes' stable address: the machine commonly wakes on a
+// different network, and a held-over address would otherwise be reported for
+// one full check before the hysteresis lets the new one through.
+func TestOrchestrator_SleepResetsIPProbeHysteresis(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.Level(99)}))
+	o := NewOrchestrator(OrchestratorConfig{Logger: logger})
+
+	o.ipv4Probe.applyHysteresis("1.2.3.4")
+	o.ipv6Probe.applyHysteresis("2001:db8::")
+
+	o.sleepMonitor.markSleep()
+
+	if got := o.ipv4Probe.applyHysteresis("5.6.7.8"); got != "5.6.7.8" {
+		t.Errorf("expected IPv4 probe to accept a new address right after sleep, got %q", got)
+	}
+	if got := o.ipv6Probe.applyHysteresis("2001:db8:1::"); got != "2001:db8:1::" {
+		t.Errorf("expected IPv6 probe to accept a new address right after sleep, got %q", got)
+	}
+}
+
+func TestOrchestrator_PublicIPv4Settled(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.Level(99)}))
+	o := NewOrchestrator(OrchestratorConfig{Logger: logger})
+
+	// Run only the manager; the probes would hit the real network.
+	o.manager.Start()
+	defer o.manager.Stop()
+
+	if o.PublicIPv4Settled() {
+		t.Fatal("expected not settled before any reading")
+	}
+
+	reading := SensorReading{Sensor: "public_ipv4", Timestamp: time.Now(), IP: net.ParseIP("1.2.3.4"), Value: "1.2.3.4"}
+
+	o.manager.Readings() <- reading
+	waitForReadings(t, o.manager, 1)
+	if o.PublicIPv4Settled() {
+		t.Error("expected not settled after a single reading")
+	}
+
+	o.manager.Readings() <- reading
+	waitForReadings(t, o.manager, 2)
+	if !o.PublicIPv4Settled() {
+		t.Error("expected settled after two consecutive identical readings")
+	}
+}
+
+func TestOrchestrator_PublicIPv4LastSwitch(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.Level(99)}))
+	o := NewOrchestrator(OrchestratorConfig{Logger: logger})
+
+	o.manager.Start()
+	defer o.manager.Stop()
+
+	if !o.PublicIPv4LastSwitch().IsZero() {
+		t.Fatal("expected no switch before any reading")
+	}
+
+	o.manager.Readings() <- SensorReading{Sensor: "public_ipv4", Timestamp: time.Now(), IP: net.ParseIP("1.2.3.4"), Value: "1.2.3.4"}
+	waitForReadings(t, o.manager, 1)
+	o.manager.Readings() <- SensorReading{Sensor: "public_ipv4", Timestamp: time.Now(), IP: net.ParseIP("5.6.7.8"), Value: "5.6.7.8"}
+	waitForSwitch(t, o.manager, false)
+
+	if o.PublicIPv4LastSwitch().IsZero() {
+		t.Error("expected the orchestrator to report the manager's last switch")
+	}
+}

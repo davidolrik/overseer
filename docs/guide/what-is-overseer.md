@@ -40,7 +40,7 @@ Sensors are the inputs to overseer's decision engine. They detect:
 | `local_ipv4` | Your local LAN IPv4 address |
 | `online` | Network connectivity status (TCP probe to well-known hosts) |
 
-Sensors use consensus-based detection (querying multiple DNS resolvers) and hysteresis to avoid flapping on transient network changes.
+Sensors use consensus-based detection and hysteresis to avoid flapping on transient network changes. The public IP is asked of several "what's my IP" services at once (DNS resolvers as fallback) and only accepted when a majority agree, and a changed address must be seen in consecutive checks before it replaces the current one.
 
 ### Locations
 

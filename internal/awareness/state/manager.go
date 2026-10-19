@@ -71,6 +71,15 @@ type StateManager struct {
 	// For external access to current state (read-only)
 	stateMu      sync.RWMutex
 	currentState StateSnapshot
+
+	// publicIPv4Streak counts how many consecutive public_ipv4 readings have
+	// reported the current value. Guarded by stateMu.
+	publicIPv4Streak int
+
+	// publicIPv4SwitchedAt is when public_ipv4 last changed straight from one
+	// usable address to another, the signature of a flapping uplink. Zero if
+	// that has never happened. Guarded by stateMu.
+	publicIPv4SwitchedAt time.Time
 }
 
 // NewStateManager creates a new state manager with the given configuration
@@ -143,6 +152,24 @@ func (m *StateManager) GetCurrentState() StateSnapshot {
 	return m.currentState
 }
 
+// ConsecutivePublicIPv4Readings returns how many consecutive public_ipv4
+// readings have reported the current address (thread-safe). A count of one
+// means the address has only been seen once and may yet be contradicted.
+func (m *StateManager) ConsecutivePublicIPv4Readings() int {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	return m.publicIPv4Streak
+}
+
+// PublicIPv4LastSwitch returns when the public IPv4 last changed straight from
+// one usable address to another (thread-safe). Zero if it never has. Ordinary
+// network changes pass through offline or unknown and do not count.
+func (m *StateManager) PublicIPv4LastSwitch() time.Time {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	return m.publicIPv4SwitchedAt
+}
+
 // GetSensorReading returns the latest reading for a sensor (thread-safe)
 // Returns nil if no reading exists for that sensor
 func (m *StateManager) GetSensorReading(name string) *SensorReading {
@@ -212,6 +239,23 @@ func (m *StateManager) processReading(reading SensorReading) {
 	// 1. Update sensor cache
 	oldReading, hadOld := m.sensorCache[reading.Sensor]
 	m.sensorCache[reading.Sensor] = reading
+
+	if reading.Sensor == "public_ipv4" {
+		m.stateMu.Lock()
+		if hadOld && readingsEqual(oldReading, reading) {
+			m.publicIPv4Streak++
+		} else {
+			m.publicIPv4Streak = 1
+		}
+		// Only a change between two usable addresses counts as a switch.
+		// Going via offline, unknown or an error is how an ordinary move
+		// between networks looks and must not be mistaken for flapping.
+		oldIP, newIP := readingIP(oldReading), readingIP(reading)
+		if hadOld && isUsablePublicIP(oldIP) && isUsablePublicIP(newIP) && !oldIP.Equal(newIP) {
+			m.publicIPv4SwitchedAt = time.Now()
+		}
+		m.stateMu.Unlock()
+	}
 
 	// Log the reading at debug level
 	m.logger.Debug("Sensor reading received",
@@ -315,6 +359,28 @@ func (m *StateManager) getIP(sensorName string) net.IP {
 		}
 	}
 	return nil
+}
+
+// readingIP returns the address a reading carries, whether as IP or as Value.
+// Nil for readings that failed or carry no address.
+func readingIP(r SensorReading) net.IP {
+	if r.Error != nil {
+		return nil
+	}
+	if r.IP != nil {
+		return r.IP
+	}
+	if r.Value != "" {
+		return net.ParseIP(r.Value)
+	}
+	return nil
+}
+
+// isUsablePublicIP reports whether ip is a real public address, as opposed to
+// the unspecified (0.0.0.0, ::) and link-local (169.254.0.0, fe80::) markers
+// the probes use for "unknown" and "offline".
+func isUsablePublicIP(ip net.IP) bool {
+	return ip != nil && !ip.IsUnspecified() && !ip.IsLinkLocalUnicast()
 }
 
 // detectChanges compares two snapshots and returns which fields changed
@@ -453,6 +519,13 @@ func (m *StateManager) RestoreSensorCache(entries []SensorCacheEntry) {
 		}
 
 		m.sensorCache[entry.Sensor] = reading
+
+		// A restored address has been seen once as far as this process knows
+		if entry.Sensor == "public_ipv4" {
+			m.stateMu.Lock()
+			m.publicIPv4Streak = 1
+			m.stateMu.Unlock()
+		}
 	}
 
 	// Evaluate state based on restored cache

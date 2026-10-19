@@ -2,9 +2,13 @@ package state
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 )
 
 func TestEnvProbe_Check_ReadsSetEnvVar(t *testing.T) {
@@ -383,6 +387,27 @@ func TestIPProbe_applyHysteresis(t *testing.T) {
 		}
 	})
 
+	t.Run("lost detection is held once, then accepted", func(t *testing.T) {
+		probe := NewIPv4Probe(nil)
+		probe.applyHysteresis("1.2.3.4") // Set stable
+
+		if result := probe.applyHysteresis(""); result != "1.2.3.4" {
+			t.Errorf("expected '1.2.3.4' held through one failed check, got %q", result)
+		}
+		if result := probe.applyHysteresis(""); result != "" {
+			t.Errorf("expected '' after two failed checks, got %q", result)
+		}
+	})
+
+	t.Run("Reset accepts the next address immediately", func(t *testing.T) {
+		probe := NewIPv4Probe(nil)
+		probe.applyHysteresis("1.2.3.4") // Set stable
+		probe.Reset()
+		if result := probe.applyHysteresis("5.6.7.8"); result != "5.6.7.8" {
+			t.Errorf("expected '5.6.7.8' right after Reset, got %q", result)
+		}
+	})
+
 	t.Run("IPv6 requires higher stability count", func(t *testing.T) {
 		probe := NewIPv6Probe(nil)
 		probe.applyHysteresis("2001:db8::1") // Set stable
@@ -497,4 +522,157 @@ func TestNetworkMonitorProbe_Check_ReturnsEmptyReading(t *testing.T) {
 	if reading.Timestamp.IsZero() {
 		t.Error("expected non-zero timestamp")
 	}
+}
+
+// ipService starts a stub "what's my IP" HTTP service that answers every
+// request with body and status after an optional delay. Returns its URL.
+func ipService(t *testing.T, body string, status int, delay time.Duration) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.WriteHeader(status)
+		fmt.Fprintln(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// httpOnlyIPv4Probe returns an IPv4 probe that only consults the given HTTP
+// services, with no DNS fallback, so tests control every answer it sees.
+func httpOnlyIPv4Probe(urls ...string) *IPProbe {
+	probe := NewIPv4Probe(nil)
+	probe.httpURLs = urls
+	probe.resolvers = nil
+	return probe
+}
+
+func TestIPProbe_checkHTTP_Consensus(t *testing.T) {
+	t.Run("unanimous answer is returned", func(t *testing.T) {
+		probe := httpOnlyIPv4Probe(
+			ipService(t, "1.2.3.4", http.StatusOK, 0),
+			ipService(t, "1.2.3.4", http.StatusOK, 0),
+			ipService(t, "1.2.3.4", http.StatusOK, 0),
+		)
+		if got := probe.checkHTTP(context.Background()); got != "1.2.3.4" {
+			t.Errorf("expected '1.2.3.4', got %q", got)
+		}
+	})
+
+	t.Run("majority wins over minority", func(t *testing.T) {
+		probe := httpOnlyIPv4Probe(
+			ipService(t, "5.6.7.8", http.StatusOK, 0),
+			ipService(t, "1.2.3.4", http.StatusOK, 0),
+			ipService(t, "5.6.7.8", http.StatusOK, 0),
+			ipService(t, "1.2.3.4", http.StatusOK, 0),
+			ipService(t, "1.2.3.4", http.StatusOK, 0),
+		)
+		if got := probe.checkHTTP(context.Background()); got != "1.2.3.4" {
+			t.Errorf("expected majority '1.2.3.4', got %q", got)
+		}
+	})
+
+	t.Run("split vote is unstable and returns nothing", func(t *testing.T) {
+		probe := httpOnlyIPv4Probe(
+			ipService(t, "1.2.3.4", http.StatusOK, 0),
+			ipService(t, "5.6.7.8", http.StatusOK, 0),
+			ipService(t, "1.2.3.4", http.StatusOK, 0),
+			ipService(t, "5.6.7.8", http.StatusOK, 0),
+			ipService(t, "", http.StatusInternalServerError, 0),
+		)
+		if got := probe.checkHTTP(context.Background()); got != "" {
+			t.Errorf("expected no answer on a split vote, got %q", got)
+		}
+	})
+
+	t.Run("single answer is not enough", func(t *testing.T) {
+		probe := httpOnlyIPv4Probe(
+			ipService(t, "1.2.3.4", http.StatusOK, 0),
+			ipService(t, "", http.StatusInternalServerError, 0),
+			ipService(t, "", http.StatusInternalServerError, 0),
+		)
+		if got := probe.checkHTTP(context.Background()); got != "" {
+			t.Errorf("expected no answer from a single service, got %q", got)
+		}
+	})
+
+	t.Run("absolute majority returns before slow services answer", func(t *testing.T) {
+		probe := httpOnlyIPv4Probe(
+			ipService(t, "1.2.3.4", http.StatusOK, 0),
+			ipService(t, "1.2.3.4", http.StatusOK, 0),
+			ipService(t, "1.2.3.4", http.StatusOK, 0),
+			ipService(t, "5.6.7.8", http.StatusOK, 3*time.Second),
+			ipService(t, "5.6.7.8", http.StatusOK, 3*time.Second),
+		)
+		start := time.Now()
+		got := probe.checkHTTP(context.Background())
+		if got != "1.2.3.4" {
+			t.Errorf("expected '1.2.3.4', got %q", got)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Errorf("expected early return once 3 of 5 agreed, took %v", elapsed)
+		}
+	})
+}
+
+func TestIPProbe_Check_Hysteresis(t *testing.T) {
+	services := func(t *testing.T, ip string) []string {
+		return []string{
+			ipService(t, ip, http.StatusOK, 0),
+			ipService(t, ip, http.StatusOK, 0),
+			ipService(t, ip, http.StatusOK, 0),
+		}
+	}
+	failing := func(t *testing.T) []string {
+		return []string{
+			ipService(t, "", http.StatusInternalServerError, 0),
+			ipService(t, "", http.StatusInternalServerError, 0),
+		}
+	}
+	check := func(probe *IPProbe) string {
+		return probe.Check(context.Background()).Value
+	}
+
+	t.Run("first address is accepted immediately", func(t *testing.T) {
+		probe := httpOnlyIPv4Probe(services(t, "1.2.3.4")...)
+		if got := check(probe); got != "1.2.3.4" {
+			t.Errorf("expected '1.2.3.4', got %q", got)
+		}
+	})
+
+	t.Run("address change needs two consecutive checks", func(t *testing.T) {
+		probe := httpOnlyIPv4Probe(services(t, "1.2.3.4")...)
+		check(probe)
+
+		probe.httpURLs = services(t, "5.6.7.8")
+		if got := check(probe); got != "1.2.3.4" {
+			t.Errorf("expected '1.2.3.4' held through the first differing check, got %q", got)
+		}
+		if got := check(probe); got != "5.6.7.8" {
+			t.Errorf("expected '5.6.7.8' after two consecutive checks, got %q", got)
+		}
+	})
+
+	t.Run("HTTP results refresh the stable address so a fallback cannot resurrect an old one", func(t *testing.T) {
+		probe := httpOnlyIPv4Probe(services(t, "5.6.7.8")...)
+		probe.applyHysteresis("9.9.9.9") // ancient address learned long ago
+		check(probe)
+		if got := check(probe); got != "5.6.7.8" {
+			t.Fatalf("expected '5.6.7.8' as the stable address, got %q", got)
+		}
+
+		// HTTP detection breaks and there is no DNS fallback either.
+		probe.httpURLs = failing(t)
+		if got := check(probe); got != "5.6.7.8" {
+			t.Errorf("expected the current address '5.6.7.8' held through one failed check, got %q", got)
+		}
+		if got := check(probe); got != "169.254.0.0" {
+			t.Errorf("expected offline address after two failed checks, got %q", got)
+		}
+	})
 }
