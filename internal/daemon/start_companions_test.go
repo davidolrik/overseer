@@ -319,7 +319,7 @@ func TestRestartCompanions_WithCompletionWait(t *testing.T) {
 		},
 	}
 
-	err := cm.RestartCompanions("my-tunnel")
+	err := cm.RestartCompanions("my-tunnel", nil)
 	// Will try to restart, which may fail (os.Executable not a real companion),
 	// but the code paths for restart + completion wait are exercised
 	_ = err
@@ -368,7 +368,7 @@ func TestRestartCompanions_WithStringWait(t *testing.T) {
 		},
 	}
 
-	err := cm.RestartCompanions("my-tunnel")
+	err := cm.RestartCompanions("my-tunnel", nil)
 	// Will fail because string won't be found in time after restart
 	_ = err
 }
@@ -416,6 +416,6 @@ func TestRestartCompanions_WithReadyDelay(t *testing.T) {
 		},
 	}
 
-	err := cm.RestartCompanions("my-tunnel")
+	err := cm.RestartCompanions("my-tunnel", nil)
 	_ = err
 }

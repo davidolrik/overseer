@@ -17,7 +17,7 @@ func TestRestartCompanions_NilCompanions(t *testing.T) {
 
 	cm := NewCompanionManager()
 
-	err := cm.RestartCompanions("nonexistent-tunnel")
+	err := cm.RestartCompanions("nonexistent-tunnel", nil)
 	if err != nil {
 		t.Errorf("expected nil error for nil companions, got: %v", err)
 	}
@@ -29,7 +29,7 @@ func TestRestartCompanions_EmptyCompanions(t *testing.T) {
 	cm := NewCompanionManager()
 	cm.companions["my-tunnel"] = make(map[string]*CompanionProcess)
 
-	err := cm.RestartCompanions("my-tunnel")
+	err := cm.RestartCompanions("my-tunnel", nil)
 	if err != nil {
 		t.Errorf("expected nil error for empty companions, got: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestRestartCompanionInPlace_NoExistingProcess(t *testing.T) {
 	// restartCompanionInPlace will try to start a new process
 	// It will fail because the executable doesn't support companion mode,
 	// but it exercises the "no existing PID" code path
-	err := cm.restartCompanionInPlace(proc)
+	err := cm.restartCompanionInPlace(proc, nil)
 	// May or may not error depending on executable path
 	_ = err
 }
@@ -100,7 +100,7 @@ func TestRestartCompanionInPlace_WithExistingProcess(t *testing.T) {
 	}
 
 	// restartCompanionInPlace will stop the old process and start a new one
-	err := cm.restartCompanionInPlace(proc)
+	err := cm.restartCompanionInPlace(proc, nil)
 	// May error because the executable path doesn't support companion mode
 	_ = err
 

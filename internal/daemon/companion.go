@@ -105,11 +105,43 @@ func (cm *CompanionManager) logCompanionEvent(alias, name, eventType, details st
 	}
 }
 
-// CompanionProgress represents a progress message during companion startup
+// CompanionProgress represents a progress message during companion startup.
+// IsOutput marks a line the companion script itself printed while being
+// waited on, as opposed to the daemon's own account of what is happening.
 type CompanionProgress struct {
-	Name    string
-	Message string
-	IsError bool
+	Name     string
+	Message  string
+	IsError  bool
+	IsOutput bool
+}
+
+// outputForwarder returns a line callback that reports the companion's own
+// output as progress. The daemon notes mixed into the stream are dropped,
+// since the caller already hears about those as ordinary progress.
+func outputForwarder(name string, sendProgress func(CompanionProgress)) func(string) {
+	return func(line string) {
+		text, ok := companionOutputText(line)
+		if !ok {
+			return
+		}
+		sendProgress(CompanionProgress{
+			Name:     name,
+			Message:  fmt.Sprintf("[%s] %s", name, text),
+			IsOutput: true,
+		})
+	}
+}
+
+// companionOutputText returns the script's own text from a line of the
+// companion output stream ("2006-01-02 15:04:05 [output] text"). The second
+// result is false for lines the daemon added itself.
+func companionOutputText(line string) (string, bool) {
+	const marker = " [output] "
+	i := strings.Index(line, marker)
+	if i < 0 {
+		return "", false
+	}
+	return strings.TrimRight(line[i+len(marker):], "\r\n"), true
 }
 
 // ProgressCallback is called for each progress message during companion startup
@@ -166,7 +198,7 @@ func (cm *CompanionManager) StartCompanions(alias string, configs []core.Compani
 			existing.Config = config
 			existing.mu.Unlock()
 
-			if err := cm.restartCompanionInPlace(existing); err != nil {
+			if err := cm.restartCompanionInPlace(existing, outputForwarder(config.Name, sendProgress)); err != nil {
 				if config.OnFailure == "block" {
 					cm.StopCompanions(alias)
 					sendProgress(CompanionProgress{
@@ -201,7 +233,7 @@ func (cm *CompanionManager) StartCompanions(alias string, configs []core.Compani
 			Message: fmt.Sprintf("Starting companion '%s'...", config.Name),
 		})
 
-		proc, readyMsg, err := cm.runCompanion(alias, config)
+		proc, readyMsg, err := cm.runCompanion(alias, config, outputForwarder(config.Name, sendProgress))
 		if err != nil {
 			if config.OnFailure == "block" {
 				// Stop any companions we already started
@@ -284,8 +316,11 @@ func (cm *CompanionManager) ClearCompanionHistory(alias string) {
 	}
 }
 
-// RestartCompanions restarts all companions for a tunnel in-place, preserving attach connections
-func (cm *CompanionManager) RestartCompanions(alias string) error {
+// RestartCompanions restarts all companions for a tunnel in-place, preserving
+// attach connections. The optional onProgress callback receives each line a
+// companion prints while it is being waited on, so a caller can show what a
+// slow or stuck script is doing.
+func (cm *CompanionManager) RestartCompanions(alias string, onProgress ProgressCallback) error {
 	cm.mu.RLock()
 	companions := cm.companions[alias]
 	cm.mu.RUnlock()
@@ -294,11 +329,17 @@ func (cm *CompanionManager) RestartCompanions(alias string) error {
 		return nil
 	}
 
+	sendProgress := func(p CompanionProgress) {
+		if onProgress != nil {
+			onProgress(p)
+		}
+	}
+
 	for name, proc := range companions {
 		proc.output.Broadcast(formatDaemonMessage("Restarting companion '%s'...\n", name))
 
 		// Restart in place (preserves broadcaster)
-		if err := cm.restartCompanionInPlace(proc); err != nil {
+		if err := cm.restartCompanionInPlace(proc, outputForwarder(name, sendProgress)); err != nil {
 			proc.output.Broadcast(formatDaemonMessage("Failed to restart: %v\n", err))
 			continue
 		}
@@ -308,9 +349,9 @@ func (cm *CompanionManager) RestartCompanions(alias string) error {
 		var waitErr error
 		switch config.WaitMode {
 		case "string":
-			waitErr = cm.waitForString(proc, config.WaitFor, config.Timeout)
+			waitErr = cm.waitForString(proc, config.WaitFor, config.Timeout, nil)
 		default: // "completion"
-			waitErr = cm.waitForCompletion(proc, config.Timeout)
+			waitErr = cm.waitForCompletion(proc, config.Timeout, nil)
 		}
 
 		if waitErr != nil {
@@ -456,8 +497,9 @@ func getCompanionSocketPath(alias, name string) string {
 }
 
 // runCompanion executes a single companion script via the wrapper
-// Returns the process, a ready message describing how it became ready, and any error
-func (cm *CompanionManager) runCompanion(alias string, config core.CompanionConfig) (*CompanionProcess, string, error) {
+// Returns the process, a ready message describing how it became ready, and any error.
+// onLine, if set, receives each output line while the companion is waited on.
+func (cm *CompanionManager) runCompanion(alias string, config core.CompanionConfig, onLine func(string)) (*CompanionProcess, string, error) {
 	// Use background context, not daemon context - we don't want the process killed
 	// when daemon context is cancelled during reload. Companions use Setsid to survive
 	// daemon death and are stopped manually via stopProcess().
@@ -562,9 +604,9 @@ func (cm *CompanionManager) runCompanion(alias string, config core.CompanionConf
 	var waitErr error
 	switch config.WaitMode {
 	case "string":
-		waitErr = cm.waitForString(proc, config.WaitFor, config.Timeout)
+		waitErr = cm.waitForString(proc, config.WaitFor, config.Timeout, onLine)
 	default: // "completion"
-		waitErr = cm.waitForCompletion(proc, config.Timeout)
+		waitErr = cm.waitForCompletion(proc, config.Timeout, onLine)
 	}
 
 	if waitErr != nil {
@@ -692,29 +734,49 @@ func (cm *CompanionManager) handleWrapperConnection(proc *CompanionProcess, conn
 	}
 }
 
-// waitForCompletion waits for the script to exit successfully
-func (cm *CompanionManager) waitForCompletion(proc *CompanionProcess, timeout time.Duration) error {
+// waitForCompletion waits for the script to exit successfully. Output that
+// arrives meanwhile is handed to onLine when set.
+func (cm *CompanionManager) waitForCompletion(proc *CompanionProcess, timeout time.Duration, onLine func(string)) error {
 	done := make(chan error, 1)
 	go func() {
 		done <- proc.Cmd.Wait()
 	}()
 
-	select {
-	case err := <-done:
-		if err != nil {
-			return fmt.Errorf("script exited with error: %w", err)
+	var outputChan chan string
+	if onLine != nil && proc.output != nil {
+		outputChan = proc.output.Subscribe()
+		defer proc.output.Unsubscribe(outputChan)
+	}
+
+	timeoutChan := time.After(timeout)
+	for {
+		select {
+		case line := <-outputChan:
+			onLine(line)
+		case err := <-done:
+			if err != nil {
+				return fmt.Errorf("script exited with error: %w", err)
+			}
+			return nil
+		case <-timeoutChan:
+			proc.Cmd.Process.Kill()
+			return fmt.Errorf("timeout after %v waiting for completion", timeout)
+		case <-proc.ctx.Done():
+			return fmt.Errorf("cancelled")
 		}
-		return nil
-	case <-time.After(timeout):
-		proc.Cmd.Process.Kill()
-		return fmt.Errorf("timeout after %v waiting for completion", timeout)
-	case <-proc.ctx.Done():
-		return fmt.Errorf("cancelled")
 	}
 }
 
-// waitForString monitors output for a specific string by subscribing to LogBroadcaster
-func (cm *CompanionManager) waitForString(proc *CompanionProcess, waitFor string, timeout time.Duration) error {
+// waitForString monitors output for a specific string by subscribing to
+// LogBroadcaster. Every line seen up to and including the match is handed to
+// onLine when set.
+func (cm *CompanionManager) waitForString(proc *CompanionProcess, waitFor string, timeout time.Duration, onLine func(string)) error {
+	report := func(line string) {
+		if onLine != nil {
+			onLine(line)
+		}
+	}
+
 	// Subscribe with history to catch strings that arrived before subscription
 	outputChan, history := proc.output.SubscribeWithHistory(100)
 	defer proc.output.Unsubscribe(outputChan)
@@ -727,6 +789,7 @@ func (cm *CompanionManager) waitForString(proc *CompanionProcess, waitFor string
 				continue // Skip lines from previous connection
 			}
 		}
+		report(line)
 		if strings.Contains(line, waitFor) {
 			return nil
 		}
@@ -740,6 +803,7 @@ func (cm *CompanionManager) waitForString(proc *CompanionProcess, waitFor string
 			if !ok {
 				return fmt.Errorf("output stream closed before finding %q", waitFor)
 			}
+			report(line)
 			if strings.Contains(line, waitFor) {
 				return nil
 			}
@@ -832,7 +896,7 @@ func (cm *CompanionManager) monitorCompanion(proc *CompanionProcess) {
 		cm.logCompanionEvent(alias, name, "companion_restarting", "auto-restart triggered")
 
 		// Restart the companion
-		if err := cm.restartCompanionInPlace(proc); err != nil {
+		if err := cm.restartCompanionInPlace(proc, nil); err != nil {
 			slog.Error("Failed to auto-restart companion",
 				"tunnel", alias,
 				"companion", name,
@@ -848,7 +912,7 @@ func (cm *CompanionManager) monitorCompanion(proc *CompanionProcess) {
 }
 
 // restartCompanionInPlace restarts a companion process in-place (reusing the same CompanionProcess struct)
-func (cm *CompanionManager) restartCompanionInPlace(proc *CompanionProcess) error {
+func (cm *CompanionManager) restartCompanionInPlace(proc *CompanionProcess, onLine func(string)) error {
 	alias := proc.TunnelAlias
 	config := proc.Config
 
@@ -991,9 +1055,9 @@ func (cm *CompanionManager) restartCompanionInPlace(proc *CompanionProcess) erro
 	var waitErr error
 	switch config.WaitMode {
 	case "string":
-		waitErr = cm.waitForString(proc, config.WaitFor, config.Timeout)
+		waitErr = cm.waitForString(proc, config.WaitFor, config.Timeout, onLine)
 	default: // "completion"
-		waitErr = cm.waitForCompletion(proc, config.Timeout)
+		waitErr = cm.waitForCompletion(proc, config.Timeout, onLine)
 	}
 
 	if waitErr != nil {
@@ -1261,7 +1325,7 @@ func (cm *CompanionManager) StartSingleCompanion(alias string, name string) erro
 	cm.mu.RUnlock()
 
 	// Start the companion
-	proc, _, err := cm.runCompanion(alias, *config)
+	proc, _, err := cm.runCompanion(alias, *config, nil)
 	if err != nil {
 		return err
 	}
@@ -1708,7 +1772,7 @@ func (cm *CompanionManager) monitorAdoptedCompanion(proc *CompanionProcess, osPr
 			cm.logCompanionEvent(alias, name, "companion_restarting", "auto-restart triggered")
 
 			// Restart the companion
-			if err := cm.restartCompanionInPlace(proc); err != nil {
+			if err := cm.restartCompanionInPlace(proc, nil); err != nil {
 				slog.Error("Failed to auto-restart adopted companion",
 					"tunnel", alias,
 					"companion", name,

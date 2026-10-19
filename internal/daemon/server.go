@@ -722,6 +722,20 @@ func (d *Daemon) handleConnection(conn net.Conn) {
 // non-overseer ssh/scp/rsync with ControlPersist) is handled: force=true
 // evicts it and proceeds; force=false reports it with a process tree and
 // fails, preserving any active user session.
+// companionProgressStatus maps a companion progress message to the status it
+// is reported with: the script's own output is debug detail, a failure is a
+// warning, and the daemon's account of events is plain information.
+func companionProgressStatus(p CompanionProgress) string {
+	switch {
+	case p.IsError:
+		return "WARN"
+	case p.IsOutput:
+		return "DEBUG"
+	default:
+		return "INFO"
+	}
+}
+
 func (d *Daemon) startTunnelStreaming(alias string, cliEnv map[string]string, stream *StreamingResponse, force bool) Response {
 	response := Response{}
 
@@ -833,22 +847,23 @@ func (d *Daemon) startTunnelStreaming(alias string, cliEnv map[string]string, st
 	if tunnelConfig := core.Config.Tunnels[alias]; tunnelConfig != nil && len(tunnelConfig.Companions) > 0 {
 		d.mu.Unlock()
 
+		// Every progress message, including the companion's own output while
+		// it is being waited on, goes to the client so a stuck script can be
+		// seen for what it is rather than as a silent minute.
+		onProgress := func(p CompanionProgress) {
+			sendMessage(p.Message, companionProgressStatus(p))
+		}
+
 		// Check if companions already exist (reconnect case)
 		if d.companionMgr.HasRunningCompanions(alias) {
 			// Reconnect case - restart existing companions in place to preserve attach connections
 			sendMessage("Restarting companion scripts...", "INFO")
-			if err := d.companionMgr.RestartCompanions(alias); err != nil {
+			if err := d.companionMgr.RestartCompanions(alias, onProgress); err != nil {
 				sendMessage(fmt.Sprintf("Failed to restart companions: %v", err), "WARN")
 			}
 		} else {
 			// Fresh start - start new companions
-			err := d.companionMgr.StartCompanions(alias, tunnelConfig.Companions, func(p CompanionProgress) {
-				if p.IsError {
-					sendMessage(p.Message, "WARN")
-				} else {
-					sendMessage(p.Message, "INFO")
-				}
-			})
+			err := d.companionMgr.StartCompanions(alias, tunnelConfig.Companions, onProgress)
 			if err != nil {
 				sendMessage(fmt.Sprintf("Companion script failed: %v", err), "ERROR")
 				return response
