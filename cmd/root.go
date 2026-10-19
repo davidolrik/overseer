@@ -14,6 +14,17 @@ import (
 	"go.olrik.dev/overseer/internal/daemon"
 )
 
+// logLevelForVerbosity maps the -v count to the level the CLI prints at.
+// Without -v only what the user needs to act on is shown; any -v also shows
+// debug detail, such as the lines a companion script prints while a connect
+// waits for it.
+func logLevelForVerbosity(verbose int) slog.Level {
+	if verbose > 0 {
+		return slog.LevelDebug
+	}
+	return slog.LevelInfo
+}
+
 func NewRootCommand() *cobra.Command {
 	var configPath string
 	var verbose int
@@ -82,7 +93,7 @@ func NewRootCommand() *cobra.Command {
 			w := os.Stderr
 			slog.SetDefault(slog.New(
 				tint.NewHandler(w, &tint.Options{
-					Level:      slog.LevelDebug,
+					Level:      logLevelForVerbosity(verbose),
 					TimeFormat: time.DateTime,
 				}),
 			))

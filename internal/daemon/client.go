@@ -114,6 +114,8 @@ func SendCommandStreaming(command string) error {
 
 		// Log the message based on status
 		switch msg.Status {
+		case "DEBUG":
+			slog.Debug(msg.Message)
 		case "INFO":
 			slog.Info(msg.Message)
 		case "WARN":

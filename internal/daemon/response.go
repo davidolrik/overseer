@@ -59,6 +59,8 @@ func (r *Response) ToJSON() string {
 func (r *Response) LogMessages() {
 	for _, message := range r.Messages {
 		switch message.Status {
+		case "DEBUG":
+			slog.Debug(message.Message)
 		case "INFO":
 			slog.Info(message.Message)
 		case "WARN":
