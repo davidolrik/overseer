@@ -2,13 +2,13 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -245,26 +245,76 @@ func expandPath(path string) string {
 	return path
 }
 
+// partialLineFlushDelay is how long an unterminated line may sit before it is
+// passed on as if it were complete. A script waiting for an answer prints its
+// prompt without a newline, and that prompt is exactly what someone watching
+// the companion needs to see.
+const partialLineFlushDelay = 500 * time.Millisecond
+
 // readPtyToChannel reads lines from a PTY master and sends them to a channel
 // PTY merges stdout and stderr, so we use a single [output] tag
 func readPtyToChannel(ptmx *os.File, output chan<- string, wg *sync.WaitGroup) {
 	defer wg.Done()
 
-	reader := bufio.NewReader(ptmx)
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			return // PTY closed or error
-		}
-
+	emit := func(text string) {
 		// Format: timestamp [output] line (stdout/stderr merged in PTY)
 		timestamp := time.Now().Format("2006-01-02 15:04:05")
-		formatted := fmt.Sprintf("%s [output] %s", timestamp, strings.TrimSuffix(line, "\n"))
+		formatted := fmt.Sprintf("%s [output] %s", timestamp, text)
 
 		// Non-blocking send - drop if channel is full
 		select {
 		case output <- formatted:
 		default:
+		}
+	}
+
+	// partial holds the start of a line whose newline has not arrived yet;
+	// the timer flushes it when the script goes quiet mid-line.
+	var mu sync.Mutex
+	var partial []byte
+	var flushTimer *time.Timer
+	flushPartial := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(partial) > 0 {
+			emit(string(partial))
+			partial = partial[:0]
+		}
+	}
+
+	buf := make([]byte, 4096)
+	for {
+		n, err := ptmx.Read(buf)
+		if n > 0 {
+			mu.Lock()
+			if flushTimer != nil {
+				flushTimer.Stop()
+			}
+			data := buf[:n]
+			for {
+				i := bytes.IndexByte(data, '\n')
+				if i < 0 {
+					partial = append(partial, data...)
+					break
+				}
+				emit(string(append(partial, data[:i]...)))
+				partial = partial[:0]
+				data = data[i+1:]
+			}
+			if len(partial) > 0 {
+				flushTimer = time.AfterFunc(partialLineFlushDelay, flushPartial)
+			}
+			mu.Unlock()
+		}
+		if err != nil {
+			// PTY closed or error: whatever is left is the script's last word
+			mu.Lock()
+			if flushTimer != nil {
+				flushTimer.Stop()
+			}
+			mu.Unlock()
+			flushPartial()
+			return
 		}
 	}
 }
