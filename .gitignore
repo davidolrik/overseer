@@ -1,6 +1,8 @@
 mise.local.toml
 /overseer
+/.host
 /dist
+/completions
 /node_modules
 /docs/.vitepress/dist
 /docs/.vitepress/cache

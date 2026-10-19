@@ -28,6 +28,37 @@ run = '''# mise tasks --local
 description = "🛠️  Build binary"
 run = ["go mod tidy", "go build -o overseer ."]
 
+[tasks."host:install"]
+description = "🏠 Build a signed snapshot and make it this host's overseer"
+# The snapshot is built exactly like a release (embedded Info.plist, Developer
+# ID signature when CODESIGN_IDENTITY is set) so macOS keeps treating it as the
+# same program from build to build; a bare `go build` is ad-hoc signed and gets
+# refused by TCC when a companion script reads another app's data. The binary
+# is copied to .host/ (outside dist/, which --clean wipes) and that directory
+# is registered with mise as version "host", leaving the release install
+# untouched. goreleaser's own -o flag is not used: it is ignored when the config
+# has more than one build id, and it does not create the output directory.
+run = [
+  "goreleaser build --snapshot --clean --single-target",
+  # Replace by rename, never in place: the running daemon has the old file
+  # mapped, and macOS kills any new exec of a file whose content no longer
+  # matches the code signature it cached for that inode.
+  "mkdir -p .host && cp dist/*/overseer .host/overseer.new && mv -f .host/overseer.new .host/overseer",
+  "mise link --force 'github:davidolrik/overseer@host' '{{ config_root }}/.host'",
+  "mise use -g 'github:davidolrik/overseer@host'",
+  # The reload starts the new daemon from the binary that runs it, so name the
+  # host build outright instead of trusting PATH, which this task's shell
+  # computed before `mise use` switched versions.
+  "'{{ config_root }}/.host/overseer' reload",
+]
+
+[tasks."host:uninstall"]
+description = "🏠 Go back to the released overseer on this host"
+run = [
+  "mise use -g 'github:davidolrik/overseer@latest'",
+  "\"$(mise where 'github:davidolrik/overseer@latest')/overseer\" reload",
+]
+
 [tasks."build:snapshot"]
 description = "🧪 Build snapshot"
 run = ["goreleaser build --snapshot --clean"]

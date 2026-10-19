@@ -60,3 +60,30 @@ honored reliably.
 If you prefer a scoped permission instead of Full Disk Access, **App
 Management** in the same pane works the same way and covers just the
 "access data from other apps" category.
+
+## Development builds
+
+A binary produced by a plain `go build` is only ad-hoc signed, and its signature
+changes with every build. macOS therefore treats each rebuild as a program it
+has never seen: the "access data from other apps" check is refused silently,
+no dialog appears, and a companion script that calls `op` sits on 1Password's
+"No accounts configured... Do you want to add an account manually now?" prompt
+until the companion times out. Run from a terminal, the same script works,
+because there the terminal app is the one being judged.
+
+`mise run host:install` builds a snapshot with goreleaser, exactly the way
+releases are built: `Info.plist` is embedded, which gives the binary the stable
+bundle identifier TCC keys its decisions on, and the result is signed when
+`CODESIGN_IDENTITY` is set. Put the same Developer ID the releases use in
+`mise.local.toml` (it is not committed):
+
+```toml
+[env]
+CODESIGN_IDENTITY = "Developer ID Application: Your Name (TEAMID)"
+```
+
+The binary is placed in `.host/` in the repository, registered with mise as
+version `host`, made the active version, and the daemon is reloaded. Grant
+`.host/overseer` access once, as described above. Because neither the path nor
+the signing identity changes from build to build, the grant survives rebuilds.
+`mise run host:uninstall` switches back to the released version.
