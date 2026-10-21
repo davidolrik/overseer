@@ -132,6 +132,61 @@ func TestVerifyConnection_ConnectionRefused(t *testing.T) {
 	}
 }
 
+func TestVerifyConnection_AgentSocketRefusedIsNotFatal(t *testing.T) {
+	quietLogger(t)
+	d := setupDaemonForVerify(t, "myhost")
+
+	r, w := io.Pipe()
+	result := make(chan error, 1)
+	go d.verifyConnection(r, "myhost", result, nil)
+
+	// A dead SSH_AUTH_SOCK makes ssh note the refusal and carry on with the
+	// identity files; the connection itself is fine.
+	go writeLines(w,
+		"debug1: get_agent_identities: ssh_get_authentication_socket: Connection refused",
+		"debug1: Authenticated to myhost ([1.2.3.4]:22).",
+		"debug1: Entering interactive session.",
+	)
+
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("expected nil error, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for verifyConnection result")
+	}
+}
+
+func TestVerifyConnection_RefusedAddressBeforeSuccessIsNotFatal(t *testing.T) {
+	quietLogger(t)
+	d := setupDaemonForVerify(t, "myhost")
+
+	r, w := io.Pipe()
+	result := make(chan error, 1)
+	go d.verifyConnection(r, "myhost", result, nil)
+
+	// A host with several addresses: ssh reports each failed address on a
+	// debug line and moves on to the next one.
+	go writeLines(w,
+		"debug1: Connecting to myhost [2001:db8::1] port 22.",
+		"debug1: connect to address 2001:db8::1 port 22: Connection refused",
+		"debug1: Connecting to myhost [1.2.3.4] port 22.",
+		"debug1: Connection established.",
+		"debug1: Authenticated to myhost ([1.2.3.4]:22).",
+		"debug1: Entering interactive session.",
+	)
+
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("expected nil error, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for verifyConnection result")
+	}
+}
+
 func TestVerifyConnection_ConnectionTimeout(t *testing.T) {
 	quietLogger(t)
 	d := setupDaemonForVerify(t, "timeout")

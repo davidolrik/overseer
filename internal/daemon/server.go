@@ -1920,7 +1920,11 @@ func (d *Daemon) verifyConnection(stderr io.ReadCloser, alias string, result cha
 			result <- tail.explain("authentication failed")
 			return
 		}
-		if strings.Contains(line, "Connection refused") {
+		// A refusal on a debug line is a step ssh recovers from on its own: an
+		// unreachable agent socket, or one address of a multi-homed host before
+		// it tries the next. The fatal form is ssh's own "connect to host ...:
+		// Connection refused", which carries no debug prefix.
+		if strings.Contains(line, "Connection refused") && !strings.HasPrefix(line, "debug") {
 			result <- tail.explain("connection refused")
 			return
 		}
