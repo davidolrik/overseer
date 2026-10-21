@@ -601,6 +601,32 @@ func TestIPProbe_checkHTTP_Consensus(t *testing.T) {
 		}
 	})
 
+	t.Run("two agreeing replies with the rest failed is not enough", func(t *testing.T) {
+		probe := httpOnlyIPv4Probe(
+			ipService(t, "5.6.7.8", http.StatusOK, 0),
+			ipService(t, "5.6.7.8", http.StatusOK, 0),
+			ipService(t, "", http.StatusInternalServerError, 0),
+			ipService(t, "", http.StatusInternalServerError, 0),
+			ipService(t, "", http.StatusInternalServerError, 0),
+		)
+		if got := probe.checkHTTP(context.Background()); got != "" {
+			t.Errorf("expected no answer from two of five services, got %q", got)
+		}
+	})
+
+	t.Run("two of three valid replies is not enough", func(t *testing.T) {
+		probe := httpOnlyIPv4Probe(
+			ipService(t, "5.6.7.8", http.StatusOK, 0),
+			ipService(t, "1.2.3.4", http.StatusOK, 0),
+			ipService(t, "5.6.7.8", http.StatusOK, 0),
+			ipService(t, "", http.StatusInternalServerError, 0),
+			ipService(t, "", http.StatusInternalServerError, 0),
+		)
+		if got := probe.checkHTTP(context.Background()); got != "" {
+			t.Errorf("expected no answer when only two of five services agree, got %q", got)
+		}
+	})
+
 	t.Run("absolute majority returns before slow services answer", func(t *testing.T) {
 		probe := httpOnlyIPv4Probe(
 			ipService(t, "1.2.3.4", http.StatusOK, 0),

@@ -295,8 +295,8 @@ func (p *IPProbe) normalizeToPrefix(ipStr string) string {
 }
 
 // checkHTTP queries HTTP "what's my IP" services and returns the consensus IP.
-// Queries all services in parallel and returns the IP a majority of the
-// replies agree on. Returns "" when the vote is split or too thin, so a
+// Queries all services in parallel and returns the IP an absolute majority
+// of the services agree on. Returns "" when the vote is split or thin, so a
 // network that genuinely hands out different addresses per connection (a
 // multi-WAN router, a carrier-grade NAT with several egress pools) reads as
 // "unknown" rather than as a different address on every check.
@@ -412,22 +412,13 @@ collect:
 		}
 	}
 
-	// Accept the leading address only when it is a strict majority of the
-	// valid replies and backed by at least two services. A tie or a lone
-	// reply is reported as unknown so the caller keeps its last stable value.
-	bestIP, bestVotes := "", 0
-	for ip, v := range votes {
-		if v > bestVotes {
-			bestIP, bestVotes = ip, v
-		}
-	}
-	if bestVotes >= 2 && bestVotes*2 > valid {
-		p.logger.Debug("HTTP IP majority reached", "ip", bestIP, "votes", bestVotes, "valid", valid)
-		return bestIP
-	}
-
+	// Anything short of an absolute majority is reported as unknown so the
+	// caller keeps its last stable value. A relative majority of the replies
+	// that arrived is not enough: on a carrier-grade NAT that spreads flows
+	// over several egress addresses, two services landing on the same
+	// minority address while others time out is a common sight, not a change.
 	if len(votes) > 0 {
-		p.logger.Debug("HTTP IP detection failed to reach consensus", "votes", votes)
+		p.logger.Debug("HTTP IP detection failed to reach consensus", "votes", votes, "valid", valid)
 	}
 
 	return ""
