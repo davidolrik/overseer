@@ -187,6 +187,60 @@ func TestVerifyConnection_RefusedAddressBeforeSuccessIsNotFatal(t *testing.T) {
 	}
 }
 
+func TestVerifyConnection_UnroutableAddressBeforeSuccessIsNotFatal(t *testing.T) {
+	quietLogger(t)
+	d := setupDaemonForVerify(t, "myhost")
+
+	r, w := io.Pipe()
+	result := make(chan error, 1)
+	go d.verifyConnection(r, "myhost", result, nil)
+
+	go writeLines(w,
+		"debug1: Connecting to myhost [2001:db8::1] port 22.",
+		"debug1: connect to address 2001:db8::1 port 22: No route to host",
+		"debug1: Connecting to myhost [1.2.3.4] port 22.",
+		"debug1: Connection established.",
+		"debug1: Authenticated to myhost ([1.2.3.4]:22).",
+		"debug1: Entering interactive session.",
+	)
+
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("expected nil error, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for verifyConnection result")
+	}
+}
+
+func TestVerifyConnection_TimedOutAddressBeforeSuccessIsNotFatal(t *testing.T) {
+	quietLogger(t)
+	d := setupDaemonForVerify(t, "myhost")
+
+	r, w := io.Pipe()
+	result := make(chan error, 1)
+	go d.verifyConnection(r, "myhost", result, nil)
+
+	go writeLines(w,
+		"debug1: Connecting to myhost [2001:db8::1] port 22.",
+		"debug1: connect to address 2001:db8::1 port 22: Connection timed out",
+		"debug1: Connecting to myhost [1.2.3.4] port 22.",
+		"debug1: Connection established.",
+		"debug1: Authenticated to myhost ([1.2.3.4]:22).",
+		"debug1: Entering interactive session.",
+	)
+
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("expected nil error, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for verifyConnection result")
+	}
+}
+
 func TestVerifyConnection_ConnectionTimeout(t *testing.T) {
 	quietLogger(t)
 	d := setupDaemonForVerify(t, "timeout")

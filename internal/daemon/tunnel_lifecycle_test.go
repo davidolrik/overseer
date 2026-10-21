@@ -37,6 +37,11 @@ func setupTestDaemon(t *testing.T) (*Daemon, *sshserver.Server, string) {
 	t.Helper()
 	quietLogger(t)
 
+	// The daemon hands ssh its own environment. Tests authenticate with an
+	// identity file, so whatever agent the developer has running must not
+	// take part, dead or alive.
+	t.Setenv("SSH_AUTH_SOCK", "")
+
 	tmpDir := t.TempDir()
 
 	// Generate client keypair
