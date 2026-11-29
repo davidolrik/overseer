@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	    Info.plist for Overseer.app. The release build places the executable at
+	    Overseer.app/Contents/MacOS/overseer and packaging/macos/bundle.sh copies
+	    this file next to it, filling in the version keys from the release tag.
+
+	    Being an .app bundle is what makes macOS TCC identify overseer by this
+	    bundle identifier instead of by the executable's path, so a Full Disk
+	    Access grant survives upgrades (see docs/troubleshooting/macos-tcc-prompts.md).
+
+	    LSUIElement keeps the bundle out of the Dock if it is ever opened from
+	    Finder; overseer is a command-line tool and has no windows.
+	-->
+	<key>CFBundleIdentifier</key>
+	<string>dev.olrik.overseer</string>
+	<key>CFBundleName</key>
+	<string>Overseer</string>
+	<key>CFBundleExecutable</key>
+	<string>overseer</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
+</dict>
+</plist>

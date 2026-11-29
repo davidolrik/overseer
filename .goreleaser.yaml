@@ -26,9 +26,11 @@ builds:
     ldflags:
       - -s -w -X go.olrik.dev/overseer/internal/core.Version={{.Version}}
 
-  # macOS builds - CGO enabled for keychain access
+  # macOS builds - CGO enabled for keychain access. The executable is built
+  # directly into its place inside Overseer.app; packaging/macos/bundle.sh
+  # adds the rest of the bundle in the post hook.
   - id: darwin-amd64
-    binary: overseer
+    binary: Overseer.app/Contents/MacOS/overseer
     main: .
     env:
       - CGO_ENABLED=1
@@ -38,19 +40,17 @@ builds:
       - amd64
     ldflags:
       - -s -w -X go.olrik.dev/overseer/internal/core.Version={{.Version}}
-      # Embed Info.plist so permission dialogs and TCC logs name the binary properly.
-      - -extldflags "-sectcreate __TEXT __info_plist Info.plist"
     flags:
       - -mod=readonly
     hooks:
       post:
-        # Releases are timestamped (notarization requires it); snapshot builds
-        # skip the timestamp so a local build never has to reach Apple.
-        - sh -c 'if [ -n "$CODESIGN_IDENTITY" ]; then codesign --sign "$CODESIGN_IDENTITY" --options runtime --entitlements entitlements.plist --timestamp{{ if .IsSnapshot }}=none{{ end }} --force --verbose "{{ .Path }}"; else echo "Skipping code signing (CODESIGN_IDENTITY not set)"; fi'
-        - sh -c 'if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then echo "Notarizing {{ .Path }}..."; ditto -c -k --keepParent "{{ .Path }}" "{{ .Path }}.zip" && xcrun notarytool submit "{{ .Path }}.zip" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait && rm "{{ .Path }}.zip" && echo "Notarization complete (stapling skipped for standalone binary)"; else echo "Skipping notarization (credentials not set)"; fi'
+        # Completes Overseer.app around the executable, then signs, notarizes
+        # and staples it. The finished bundle lands in dist/app-<os>-<arch>/,
+        # where the darwin archive below picks up the non-executable parts.
+        - packaging/macos/bundle.sh "{{ .Path }}" "{{ .Version }}" "{{ .Major }}.{{ .Minor }}.{{ .Patch }}" "{{ .Os }}" "{{ .Arch }}" "{{ .IsSnapshot }}"
 
   - id: darwin-arm64
-    binary: overseer
+    binary: Overseer.app/Contents/MacOS/overseer
     main: .
     env:
       - CGO_ENABLED=1
@@ -60,19 +60,19 @@ builds:
       - arm64
     ldflags:
       - -s -w -X go.olrik.dev/overseer/internal/core.Version={{.Version}}
-      # Embed Info.plist so permission dialogs and TCC logs name the binary properly.
-      - -extldflags "-sectcreate __TEXT __info_plist Info.plist"
     flags:
       - -mod=readonly
     hooks:
       post:
-        # Releases are timestamped (notarization requires it); snapshot builds
-        # skip the timestamp so a local build never has to reach Apple.
-        - sh -c 'if [ -n "$CODESIGN_IDENTITY" ]; then codesign --sign "$CODESIGN_IDENTITY" --options runtime --entitlements entitlements.plist --timestamp{{ if .IsSnapshot }}=none{{ end }} --force --verbose "{{ .Path }}"; else echo "Skipping code signing (CODESIGN_IDENTITY not set)"; fi'
-        - sh -c 'if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then echo "Notarizing {{ .Path }}..."; ditto -c -k --keepParent "{{ .Path }}" "{{ .Path }}.zip" && xcrun notarytool submit "{{ .Path }}.zip" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait && rm "{{ .Path }}.zip" && echo "Notarization complete (stapling skipped for standalone binary)"; else echo "Skipping notarization (credentials not set)"; fi'
+        # Completes Overseer.app around the executable, then signs, notarizes
+        # and staples it. The finished bundle lands in dist/app-<os>-<arch>/,
+        # where the darwin archive below picks up the non-executable parts.
+        - packaging/macos/bundle.sh "{{ .Path }}" "{{ .Version }}" "{{ .Major }}.{{ .Minor }}.{{ .Patch }}" "{{ .Os }}" "{{ .Arch }}" "{{ .IsSnapshot }}"
 
 archives:
-  - formats: [tar.gz]
+  - id: linux
+    ids: [linux]
+    formats: [tar.gz]
     files:
       - src: "./completions/*"
         dst: completions
@@ -85,6 +85,34 @@ archives:
       {{- else }}{{ .Arch }}{{ end }}
       {{- if .Arm }}v{{ .Arm }}{{ end }}
 
+  # macOS archives contain Overseer.app plus bin/overseer, a symlink into the
+  # bundle, so `tar xzf` followed by adding bin/ to PATH works, and mise finds
+  # the executable where it expects it. The executable itself is the build
+  # artifact; the other bundle files come from the copy bundle.sh leaves in
+  # dist/app-<os>-<arch>/. The stapled notarization ticket only exists for
+  # notarized releases, which is why it is a glob.
+  - id: darwin
+    ids: [darwin-amd64, darwin-arm64]
+    formats: [tar.gz]
+    files:
+      - src: "./completions/*"
+        dst: completions
+      - src: "./packaging/macos/bin/overseer"
+        dst: bin
+      - src: "./dist/app-{{ .Os }}-{{ .Arch }}/Overseer.app/Contents/Info.plist"
+        dst: Overseer.app/Contents/Info.plist
+      - src: "./dist/app-{{ .Os }}-{{ .Arch }}/Overseer.app/Contents/PkgInfo"
+        dst: Overseer.app/Contents/PkgInfo
+      - src: "./dist/app-{{ .Os }}-{{ .Arch }}/Overseer.app/Contents/_CodeSignature/*"
+        dst: Overseer.app/Contents/_CodeSignature
+      - src: "./dist/app-{{ .Os }}-{{ .Arch }}/Overseer.app/Contents/CodeResources*"
+        dst: Overseer.app/Contents
+    name_template: >-
+      {{ .ProjectName }}_
+      {{- title .Os }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else }}{{ .Arch }}{{ end }}
+
 brews:
   - repository:
       owner: davidolrik
@@ -95,7 +123,12 @@ brews:
     description: SSH Tunnel Manager
     license: MIT
     install: |
-      bin.install "overseer"
+      if OS.mac?
+        prefix.install "Overseer.app"
+        bin.install_symlink prefix/"Overseer.app/Contents/MacOS/overseer"
+      else
+        bin.install "overseer"
+      end
       bash_completion.install "completions/overseer.bash" => "overseer"
       zsh_completion.install "completions/overseer.zsh" => "_overseer"
       fish_completion.install "completions/overseer.fish" => "overseer.fish"

@@ -130,8 +130,9 @@ Developer ID the releases use in `mise.local.toml` (it is not committed):
 CODESIGN_IDENTITY = "Developer ID Application: Your Name (TEAMID)"
 ```
 
-The binary is placed in `.host/` in the repository, registered with mise as
-version `host`, made the active version, and the daemon is reloaded. Grant
-`.host/overseer` Full Disk Access once, as described above. Because neither the
-path nor the signing identity changes from build to build, the grant survives
-rebuilds. `mise run host:uninstall` switches back to the released version.
+The bundle is placed in `.host/Overseer.app` in the repository, registered
+with mise as version `host`, made the active version, and the daemon is
+reloaded. Grant `.host/Overseer.app` Full Disk Access once, as described
+above. Because neither the bundle identifier nor the signing identity changes
+from build to build, the grant survives rebuilds. `mise run host:uninstall`
+switches back to the released version.
