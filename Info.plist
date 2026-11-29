@@ -3,11 +3,12 @@
 <plist version="1.0">
 <dict>
 	<!--
-	    Embedded into the Mach-O __TEXT,__info_plist section at link time so
-	    macOS TCC grants (App Data, App Management, etc.) persist across
-	    invocations and across overseer upgrades. Without a stable
-	    CFBundleIdentifier, TCC cannot durably record the "Allow" decision
-	    for an unbundled CLI tool and re-prompts every launch.
+	    Embedded into the Mach-O __TEXT,__info_plist section at link time.
+	    This gives macOS a display name and bundle identifier for the binary
+	    in permission dialogs and logs. It does not change how TCC keys its
+	    grants: an executable outside an .app bundle is always identified by
+	    its resolved absolute path, so grants are per path, not per identifier
+	    (see docs/troubleshooting/macos-tcc-prompts.md).
 	-->
 	<key>CFBundleIdentifier</key>
 	<string>dev.olrik.overseer</string>

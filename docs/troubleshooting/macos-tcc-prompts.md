@@ -1,81 +1,129 @@
-# macOS permission prompts on every run (App Data / App Management)
+# macOS: "overseer would like to access data from other apps"
 
 If a companion script reads data belonging to another app — for example calling
-`op` to fetch a secret from 1Password, or reading a configuration file inside
-another app's sandboxed container — macOS shows this dialog:
+`op` to fetch a secret from 1Password, or reading a file inside another app's
+container — macOS shows this dialog:
 
 > **"overseer" would like to access data from other apps.**
 
-Clicking **Allow** should make the decision persistent, but for overseer — and
-for command-line tools in general — the dialog often reappears on every single
-invocation even after you've approved it.
+Clicking **Allow** does not make it go away: the dialog comes back on the next
+companion run. On recent macOS versions it may not appear at all, and the
+companion simply fails with `operation not permitted` (for `op`, this shows up
+as 1Password asking to "add an account manually" until the companion times
+out).
 
-## Why the dialog doesn't stick
+## What is going on
 
 macOS records consent decisions in TCC (Transparency, Consent, and Control).
-For properly bundled `.app` applications, the decision is keyed on the bundle
-identifier and survives upgrades cleanly. For unbundled Mach-O executables like
-overseer, TCC records the decision by absolute path, and — for the specific
-`kTCCServiceSystemPolicyAppData` service that governs "access data from other
-apps" — the record written by the dialog's **Allow** button is frequently not
-honored on subsequent access attempts. The row is in the database, but macOS
-keeps re-evaluating and re-prompting anyway.
+Four facts about how TCC treats overseer explain everything on this page:
 
-This is a long-standing TCC behavior for command-line tools, not something
-overseer can fix on its side.
+1. **overseer is the process being judged.** Companion scripts are started with
+   macOS "responsibility" disclaimed, so the companion wrapper — the overseer
+   binary itself — is the responsible process for everything the script runs.
+   When `op` reads 1Password's container, macOS asks whether *overseer* may do
+   so, not `op` and not your terminal.
 
-## The fix
+2. **The check is Full Disk Access first, then App Data.** The sandbox first
+   asks TCC whether the responsible process has Full Disk Access
+   (`kTCCServiceSystemPolicyAllFiles`). If it does, the read is allowed and
+   nothing else is consulted. Only otherwise does it fall through to the App
+   Data service (`kTCCServiceSystemPolicyAppData`), which is what the dialog
+   belongs to. **App Management** is a different service (modifying other
+   apps' bundles) and is never consulted, so granting it does nothing here.
 
-The combination below is reliable and survives overseer upgrades.
+3. **App Data has no switch in System Settings.** The Privacy & Security pane
+   does not list this service, so the dialog is the only way to grant it — and
+   a grant made through the dialog is scoped to the responsible process that
+   asked. Every companion run is a fresh wrapper process, so every run asks
+   again. Full Disk Access is the only persistent permission that covers it.
 
-### 1. Create a stable path to the binary
+4. **TCC identifies overseer by its absolute path.** overseer is a plain
+   executable, not an `.app` bundle, so TCC keys its decisions on the *resolved*
+   path of the binary — symlinks are followed, both by the file picker in
+   System Settings and by TCC at runtime. The code signature is verified
+   against the stored record but is not what the record is looked up by: the
+   same signed binary at a different path has no grant.
 
-The goal is a fixed path that always points at the current overseer install,
-so that a permission you grant once doesn't evaporate on the next release.
+Point 4 is what makes upgrades painful. A Homebrew install lives at
+`/opt/homebrew/Cellar/overseer/<version>/bin/overseer`, and a mise install at
+`~/.local/share/mise/installs/github-davidolrik-overseer/<version>/overseer`.
+Every release is a new path, so a grant made for one version is silently dead
+after the next upgrade, leaving a stale entry in the Full Disk Access list.
 
-If you installed overseer via `mise`, create a symlink through the
-`latest` directory mise maintains:
+## The fix: Full Disk Access on a path that never changes
+
+### 1. Pick the path
+
+The path you grant must be the **real file** macOS will execute, and it must
+stay the same across upgrades. Symlinks do not help: System Settings resolves
+them when you pick the file, and TCC resolves them when overseer runs.
+
+**Homebrew.** `/opt/homebrew/bin/overseer` is a symlink into the Cellar. If you
+pick it, System Settings will show the resolved Cellar path — that is expected
+and correct for the version you have installed right now. The grant stops
+working after `brew upgrade overseer`, so either re-add the new Cellar path
+after each upgrade, or keep a copy of the binary at a fixed path and run the
+daemon from that copy instead:
 
 ```sh
-ln -s ~/.local/share/mise/installs/github-davidolrik-overseer/latest/overseer \
-      ~/.local/bin/overseer
+mkdir -p ~/.local/libexec
+cp "$(readlink -f /opt/homebrew/bin/overseer)" ~/.local/libexec/overseer
 ```
 
-Make sure `~/.local/bin` is early in your `$PATH`. If you installed via
-Homebrew, `/opt/homebrew/bin/overseer` is already a stable symlink — skip this
-step and use that path in the next one.
+Repeat the `cp` after each upgrade; because the path does not change, the grant
+survives. If you use `brew services`, the launchd job runs the Cellar binary,
+so the copy only helps when you start the daemon yourself with
+`~/.local/libexec/overseer start`.
+
+**mise.** Same situation: the `latest` symlink resolves to the versioned
+directory. Copy the binary to a fixed path as above, or re-add the new
+versioned path after each `mise upgrade`.
 
 ### 2. Grant the binary Full Disk Access
 
-Full Disk Access is a superset of the App Data permission and, unlike the
-dialog's **Allow** button, grants added manually through System Settings are
-honored reliably.
-
 1. Open **System Settings → Privacy & Security → Full Disk Access**.
 2. Click **`+`**.
-3. Press **⇧⌘G** and paste the stable path from the previous step
-   (`~/.local/bin/overseer` or `/opt/homebrew/bin/overseer`).
+3. Press **⇧⌘G** and paste the path from the previous step.
 4. Toggle the entry on.
+5. Restart the daemon so the new permission applies: `overseer restart`.
 
-If you prefer a scoped permission instead of Full Disk Access, **App
-Management** in the same pane works the same way and covers just the
-"access data from other apps" category.
+Grants made here are recorded as "System Set" and are honored on every run,
+unlike the dialog's **Allow** button.
+
+## Checking what TCC is doing
+
+TCC's attribution lines are only logged at info/debug level, so pass
+`--info --debug`. Use the full path to `log`; in zsh, `log` is shadowed by a
+shell builtin.
+
+```sh
+/usr/bin/log show --last 30m --info --debug --style compact \
+  --predicate 'process == "tccd" AND eventMessage CONTAINS "overseer"'
+```
+
+Lines to look for:
+
+- `IDENTITY_ATTRIBUTION: identifier = /path/to/overseer, type 1` — the path TCC
+  is keying on. This is the path to grant.
+- `Handling access request to kTCCServiceSystemPolicyAllFiles ... Allowed
+  (System Set)` — the Full Disk Access grant was found and the read proceeds.
+- `... kTCCServiceSystemPolicyAllFiles ... Denied` followed by a
+  `kTCCServiceSystemPolicyAppData` request — no grant for this path; you are
+  about to get the dialog, or a silent denial.
 
 ## Development builds
 
-A binary produced by a plain `go build` is only ad-hoc signed, and its signature
-changes with every build. macOS therefore treats each rebuild as a program it
-has never seen: the "access data from other apps" check is refused silently,
-no dialog appears, and a companion script that calls `op` sits on 1Password's
-"No accounts configured... Do you want to add an account manually now?" prompt
+A binary produced by a plain `go build` is only ad-hoc signed, so its code
+signature changes with every build and TCC refuses the stored record even if
+the path matches. The "access data from other apps" check is then refused
+silently, and a companion script that calls `op` sits on 1Password's "No
+accounts configured... Do you want to add an account manually now?" prompt
 until the companion times out. Run from a terminal, the same script works,
 because there the terminal app is the one being judged.
 
 `mise run host:install` builds a snapshot with goreleaser, exactly the way
-releases are built: `Info.plist` is embedded, which gives the binary the stable
-bundle identifier TCC keys its decisions on, and the result is signed when
-`CODESIGN_IDENTITY` is set. Put the same Developer ID the releases use in
-`mise.local.toml` (it is not committed):
+releases are built, and signs it when `CODESIGN_IDENTITY` is set. Put the same
+Developer ID the releases use in `mise.local.toml` (it is not committed):
 
 ```toml
 [env]
@@ -84,6 +132,6 @@ CODESIGN_IDENTITY = "Developer ID Application: Your Name (TEAMID)"
 
 The binary is placed in `.host/` in the repository, registered with mise as
 version `host`, made the active version, and the daemon is reloaded. Grant
-`.host/overseer` access once, as described above. Because neither the path nor
-the signing identity changes from build to build, the grant survives rebuilds.
-`mise run host:uninstall` switches back to the released version.
+`.host/overseer` Full Disk Access once, as described above. Because neither the
+path nor the signing identity changes from build to build, the grant survives
+rebuilds. `mise run host:uninstall` switches back to the released version.
