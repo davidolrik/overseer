@@ -56,18 +56,9 @@ For zero-downtime upgrades that preserve tunnel connections, use 'overseer reloa
 			}
 
 			// Start new daemon (uses same logic as 'overseer start')
-			daemonCmd, err := daemon.StartDaemon()
-			if err != nil {
+			if err := daemon.LaunchDaemon(true); err != nil {
 				if !quiet {
 					slog.Error(fmt.Sprintf("Failed to start daemon: %v", err))
-				}
-				return
-			}
-
-			// Wait for daemon to be ready
-			if err := daemon.WaitForDaemon(daemonCmd); err != nil {
-				if !quiet {
-					slog.Error(fmt.Sprintf("Daemon failed to start: %v", err))
 				}
 				return
 			}

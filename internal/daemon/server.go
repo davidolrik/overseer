@@ -27,6 +27,7 @@ import (
 	"go.olrik.dev/overseer/internal/core"
 	"go.olrik.dev/overseer/internal/db"
 	"go.olrik.dev/overseer/internal/keyring"
+	"go.olrik.dev/overseer/internal/service"
 )
 
 // Daemon manages the SSH tunnel processes and security context.
@@ -565,8 +566,9 @@ func (d *Daemon) handleConnection(conn net.Conn) {
 			d.listener.Close()
 		}
 
-		// Exit WITHOUT killing tunnels/companions - they will be adopted by new daemon
-		os.Exit(0)
+		// Exit WITHOUT killing tunnels/companions - they will be adopted by new daemon.
+		// Under a service manager the exit status is what asks it for that new daemon.
+		os.Exit(reloadExitCode(service.Managed()))
 	case "STOP":
 		response = d.stopDaemon()
 		// Send response before shutting down

@@ -6,6 +6,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.olrik.dev/overseer/internal/daemon"
+	"go.olrik.dev/overseer/internal/service"
 )
 
 func NewReloadCommand() *cobra.Command {
@@ -42,6 +43,8 @@ reconnected automatically based on security context rules.`,
 				slog.Info("Reloading daemon (hot reload - tunnels will be preserved)...")
 			}
 
+			previousPID, _ := daemon.DaemonPID()
+
 			// Send RELOAD command to trigger state save before shutdown
 			_, err = daemon.SendCommand("RELOAD")
 			if err != nil {
@@ -51,28 +54,31 @@ reconnected automatically based on security context rules.`,
 				return
 			}
 
-			// Wait for daemon to fully stop
-			if err := daemon.WaitForDaemonStop(); err != nil {
-				if !quiet {
-					slog.Warn(fmt.Sprintf("Daemon stop verification failed: %v", err))
+			if st, err := service.Status(); err == nil && st.Loaded {
+				// The service manager starts the replacement on its own as
+				// soon as the old daemon exits, so what marks the end of the
+				// reload is a different daemon answering, not silence.
+				if err := daemon.WaitForDaemonReplacement(previousPID); err != nil {
+					if !quiet {
+						slog.Error(fmt.Sprintf("Daemon failed to come back: %v", err))
+					}
+					return
 				}
-			}
+			} else {
+				// Wait for daemon to fully stop
+				if err := daemon.WaitForDaemonStop(); err != nil {
+					if !quiet {
+						slog.Warn(fmt.Sprintf("Daemon stop verification failed: %v", err))
+					}
+				}
 
-			// Start new daemon (uses same logic as 'overseer start')
-			daemonCmd, err := daemon.StartDaemon()
-			if err != nil {
-				if !quiet {
-					slog.Error(fmt.Sprintf("Failed to start daemon: %v", err))
+				// Start new daemon (uses same logic as 'overseer start')
+				if err := daemon.LaunchDaemon(true); err != nil {
+					if !quiet {
+						slog.Error(fmt.Sprintf("Failed to start daemon: %v", err))
+					}
+					return
 				}
-				return
-			}
-
-			// Wait for daemon to be ready
-			if err := daemon.WaitForDaemon(daemonCmd); err != nil {
-				if !quiet {
-					slog.Error(fmt.Sprintf("Daemon failed to start: %v", err))
-				}
-				return
 			}
 
 			if !quiet {

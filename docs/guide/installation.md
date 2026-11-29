@@ -67,6 +67,32 @@ sudo mv overseer /usr/local/bin/
 overseer version
 ```
 
+## Run as a Login Service {#service}
+
+By default the daemon is started on demand by the first `overseer` command that
+needs it. To have it start when you log in, and be restarted if it ever exits
+unexpectedly, install it as a service:
+
+```sh
+overseer service install
+```
+
+On macOS this registers a LaunchAgent in your user session; it shows up under
+**System Settings → General → Login Items & Extensions** as "Overseer". A
+daemon that is already running is handed over to the service without
+disconnecting its tunnels. `overseer start`, `stop`, `restart` and `reload`
+keep working and go through the service manager.
+
+```sh
+overseer service status     # is it installed and running?
+overseer service uninstall  # stop the daemon and remove the service
+```
+
+The service runs the `overseer` executable the install command was invoked
+through, so install it from the overseer you want to keep — for a Homebrew
+install that is the one on your `PATH`. The daemon's log is written to
+`~/Library/Logs/overseer.log`.
+
 ## Next Steps
 
 Continue to the [Quick Start](/guide/quick-start) to set up your first configuration.

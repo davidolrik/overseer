@@ -10,6 +10,7 @@
 | `overseer reload`  | Hot reload config (preserves active tunnels)       |
 | `overseer daemon`  | Run daemon in foreground (for debugging)           |
 | `overseer attach`  | Attach to daemon's log output (Ctrl+C to detach)   |
+| `overseer service` | Run the daemon as a login service (see below)      |
 
 ### `start`
 
@@ -34,6 +35,16 @@ Hot reload re-reads your config file without restarting the daemon. Active tunne
 ### `restart`
 
 Cold restart stops the daemon and all tunnels, then starts fresh. Tunnels reconnect based on the current context evaluation.
+
+### `service`
+
+```sh
+overseer service install    # start at login, restart on unexpected exit
+overseer service status
+overseer service uninstall  # stop the daemon and remove the service
+```
+
+Runs the daemon under the operating system's service manager instead of as a child of your shell. On macOS this is a LaunchAgent in your user session, listed under **System Settings → General → Login Items & Extensions** as "Overseer". `install` hands a running daemon over without disconnecting its tunnels, and `start`, `stop`, `restart` and `reload` keep working through the service manager afterwards. See [Installation](/guide/installation#service) for details.
 
 ## Tunnel Management
 

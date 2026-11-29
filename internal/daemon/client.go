@@ -9,11 +9,13 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"go.olrik.dev/overseer/internal/core"
+	"go.olrik.dev/overseer/internal/service"
 )
 
 var (
@@ -135,14 +137,7 @@ func EnsureDaemonIsRunning() {
 	}
 
 	slog.Info("Daemon not running. Starting it now...")
-	cmd, err := StartDaemon()
-	if err != nil {
-		slog.Error(fmt.Sprintf("Fatal: %v", err))
-		os.Exit(1)
-	}
-	slog.Info(fmt.Sprintf("Daemon process launched with PID: %d", cmd.Process.Pid))
-
-	if err := WaitForDaemon(cmd); err != nil {
+	if err := LaunchDaemon(true); err != nil {
 		slog.Error(fmt.Sprintf("Fatal: %v", err))
 		os.Exit(1)
 	}
@@ -269,4 +264,75 @@ func WaitForDaemonStop() error {
 		}
 	}
 	return fmt.Errorf("daemon did not stop in time")
+}
+
+// LaunchDaemon starts the daemon the way this installation expects. When the
+// daemon is installed as a service, the service manager is asked to start it,
+// so the daemon that ends up running is the one the manager supervises and
+// restarts. Otherwise the daemon is started as a detached child of this
+// process. With wait set, LaunchDaemon returns once the daemon answers on its
+// socket, and reports a daemon that died during startup.
+func LaunchDaemon(wait bool) error {
+	if st, err := service.Status(); err == nil && st.Loaded {
+		if err := service.Start(); err != nil {
+			return fmt.Errorf("failed to start the daemon service: %w", err)
+		}
+		if !wait {
+			return nil
+		}
+		return WaitForDaemonSocket()
+	}
+
+	cmd, err := StartDaemon()
+	if err != nil {
+		return err
+	}
+	if !wait {
+		return nil
+	}
+	return WaitForDaemon(cmd)
+}
+
+// WaitForDaemonSocket waits for a daemon that something other than this
+// process started, such as the service manager, to answer on its socket.
+func WaitForDaemonSocket() error {
+	for range 50 {
+		time.Sleep(100 * time.Millisecond)
+		if _, err := sendCommandWithTimeout("STATUS", 500*time.Millisecond); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("daemon did not answer on its socket in time")
+}
+
+// daemonReplacementTimeout bounds WaitForDaemonReplacement. It is a variable
+// so tests can shorten it.
+var daemonReplacementTimeout = 5 * time.Second
+
+// DaemonPID returns the PID recorded in the daemon's PID file.
+func DaemonPID() (int, error) {
+	data, err := os.ReadFile(core.GetPIDFilePath())
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(strings.TrimSpace(string(data)))
+}
+
+// WaitForDaemonReplacement waits until a daemon other than previousPID answers
+// on the socket. Under a service manager the replacement daemon can be up
+// before the old one has finished exiting, so waiting for silence on the
+// socket would either fail or mistake the old daemon for the new one.
+func WaitForDaemonReplacement(previousPID int) error {
+	deadline := time.Now().Add(daemonReplacementTimeout)
+	for time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		pid, err := DaemonPID()
+		if err != nil || pid == previousPID {
+			continue
+		}
+		if _, err := sendCommandWithTimeout("STATUS", 500*time.Millisecond); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("no replacement daemon answered within %s", daemonReplacementTimeout)
 }

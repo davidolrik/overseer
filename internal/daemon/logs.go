@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/lmittmann/tint"
 	"go.olrik.dev/overseer/internal/awareness/state"
+	"go.olrik.dev/overseer/internal/service"
 )
 
 // LogBroadcaster manages streaming logs to multiple clients
@@ -130,18 +132,74 @@ func (lw *LogWriter) Write(p []byte) (n int, err error) {
 
 // setupLogging configures the daemon's logger to broadcast to connected clients
 func (d *Daemon) setupLogging() {
-	// Create a multi-writer that writes to both stderr and the broadcaster
 	logWriter := &LogWriter{broadcaster: d.logBroadcast}
-	multiWriter := io.MultiWriter(os.Stderr, logWriter)
+	slog.SetDefault(slog.New(newDaemonLogHandler(os.Stderr, logWriter, service.Managed())))
+}
 
-	// Set up tint handler with the multi-writer
-	handler := tint.NewHandler(multiWriter, &tint.Options{
-		Level:      slog.LevelDebug,
-		TimeFormat: time.DateTime,
-	})
+// newDaemonLogHandler builds the daemon's slog handler. Connected `overseer
+// logs` clients always receive every level through the broadcaster, so that
+// -v on the client side can show debug output. What reaches stderr depends on
+// who reads it: started by hand, stderr is a terminal or the starting client's
+// capture file and gets the same coloured debug stream; started by the service
+// manager, stderr is a log file that nothing rotates, so it gets info and
+// above without colour codes.
+func newDaemonLogHandler(stderr, broadcast io.Writer, managed bool) slog.Handler {
+	options := func(level slog.Level, noColor bool) *tint.Options {
+		return &tint.Options{
+			Level:      level,
+			TimeFormat: time.DateTime,
+			NoColor:    noColor,
+		}
+	}
+	if !managed {
+		return tint.NewHandler(io.MultiWriter(stderr, broadcast), options(slog.LevelDebug, false))
+	}
+	return teeHandler{
+		tint.NewHandler(stderr, options(slog.LevelInfo, true)),
+		tint.NewHandler(broadcast, options(slog.LevelDebug, false)),
+	}
+}
 
-	// Set as the default logger
-	slog.SetDefault(slog.New(handler))
+// teeHandler forwards each record to every handler that is enabled for its
+// level, so two destinations can have different levels and formatting.
+type teeHandler []slog.Handler
+
+func (t teeHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	for _, h := range t {
+		if h.Enabled(ctx, level) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t teeHandler) Handle(ctx context.Context, record slog.Record) error {
+	var firstErr error
+	for _, h := range t {
+		if !h.Enabled(ctx, record.Level) {
+			continue
+		}
+		if err := h.Handle(ctx, record.Clone()); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (t teeHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	out := make(teeHandler, len(t))
+	for i, h := range t {
+		out[i] = h.WithAttrs(attrs)
+	}
+	return out
+}
+
+func (t teeHandler) WithGroup(name string) slog.Handler {
+	out := make(teeHandler, len(t))
+	for i, h := range t {
+		out[i] = h.WithGroup(name)
+	}
+	return out
 }
 
 // handleLogs streams daemon logs to the client until they disconnect

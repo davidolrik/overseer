@@ -122,6 +122,7 @@ func NewRootCommand() *cobra.Command {
 		NewReloadCommand(),
 		NewResetCommand(),
 		NewRestartCommand(),
+		NewServiceCommand(),
 		NewStartCommand(),
 		NewStatsCommand(),
 		NewStatusCommand(),
