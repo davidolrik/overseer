@@ -179,17 +179,14 @@ Match host *.internal.example.com exec "~/.local/bin/need-gateway.sh"
 When writing scripts that integrate with overseer:
 
 1. **Read from export files** — Don't call `overseer status` in tight loops. Read the exported files instead — they're updated atomically on every state change.
-
 1. **Handle missing files gracefully** — The export files may not exist if overseer hasn't started yet:
 
-```sh
-CONTEXT=$(cat ~/.config/overseer/context.txt 2>/dev/null || echo "unknown")
-```
+   ```sh
+   CONTEXT=$(cat ~/.config/overseer/context.txt 2>/dev/null || echo "unknown")
+   ```
 
 1. **Use the dotenv file for multiple variables** — If you need more than one variable, source the dotenv file once rather than reading multiple files:
 
-```sh
-source ~/.config/overseer/overseer.env 2>/dev/null
-```
-
-1. **Debounce reactions** — If watching for file changes, add a small delay to avoid reacting to intermediate states during rapid network transitions.
+   ```sh
+   source ~/.config/overseer/overseer.env 2>/dev/null
+   ```1. **Debounce reactions** — If watching for file changes, add a small delay to avoid reacting to intermediate states during rapid network transitions.
