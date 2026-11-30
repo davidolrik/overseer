@@ -28,13 +28,13 @@ Whatever your workflow needs.
 ### Install using Homebrew
 
 ```sh
-brew install davidolrik/tap/overseer
+brew install --cask davidolrik/tap/overseer
 ```
 
-To start overseer as a background service:
+To start overseer when you log in, and keep it running:
 
 ```sh
-brew services start overseer
+overseer service install
 ```
 
 ### Install using mise

@@ -2,21 +2,42 @@
 
 ## Homebrew (Recommended) {#homebrew}
 
+overseer ships as a cask: `Overseer.app` goes to `/Applications` and the
+`overseer` command is linked into Homebrew's `bin`. The bundle is what lets
+macOS remember permission grants across upgrades (see
+[macOS permission prompts](/troubleshooting/macos-tcc-prompts)).
+
 ```sh
-brew install davidolrik/tap/overseer
+brew install --cask davidolrik/tap/overseer
 ```
 
-To start overseer as a background service:
+To start overseer when you log in, and keep it running:
 
 ```sh
-brew services start overseer
+overseer service install
 ```
 
 To update later:
 
 ```sh
-brew upgrade overseer
+brew upgrade --cask overseer
 ```
+
+A running daemon is hot-reloaded into the new version, keeping its tunnels.
+
+::: warning Upgrading from the formula
+Versions before 2.10 were a Homebrew formula with a `brew services` job.
+Homebrew does not move an installed formula to a cask by itself, so do it once
+by hand:
+
+```sh
+brew services stop overseer
+brew uninstall overseer
+brew install --cask davidolrik/tap/overseer
+overseer service install
+```
+
+:::
 
 ## mise {#mise}
 

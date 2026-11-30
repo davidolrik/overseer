@@ -113,30 +113,55 @@ archives:
       {{- if eq .Arch "amd64" }}x86_64
       {{- else }}{{ .Arch }}{{ end }}
 
-brews:
-  - repository:
+# Homebrew ships the macOS build as a cask: casks are how Homebrew installs
+# .app bundles, and goreleaser has deprecated formula generation. The bundle
+# goes to /Applications and the executable is linked into Homebrew's bin, so
+# `overseer` on PATH is a stable path into a stable bundle. Casks have no
+# notion of a background service, which is what `overseer service install`
+# is for; the service is cleaned up on `brew uninstall --zap`, and a plain
+# `brew uninstall` leaves a job that launchd parks until overseer returns.
+homebrew_casks:
+  - name: overseer
+    repository:
       owner: davidolrik
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
-    directory: Formula
+    ids: [darwin]
     homepage: https://overseer.olrik.dev/
     description: SSH Tunnel Manager
     license: MIT
-    install: |
-      if OS.mac?
-        prefix.install "Overseer.app"
-        bin.install_symlink prefix/"Overseer.app/Contents/MacOS/overseer"
-      else
-        bin.install "overseer"
-      end
-      bash_completion.install "completions/overseer.bash" => "overseer"
-      zsh_completion.install "completions/overseer.zsh" => "_overseer"
-      fish_completion.install "completions/overseer.fish" => "overseer.fish"
-    service: |
-      run [opt_bin/"overseer", "daemon"]
-      keep_alive true
-      log_path var/"log/overseer.log"
-      error_log_path var/"log/overseer.log"
+    # The bundle is moved to /Applications and the executable inside it is
+    # linked into Homebrew's bin. The `#{appdir}` is Ruby interpolation for
+    # Homebrew, not a goreleaser template, and passes through untouched.
+    custom_block: |
+      app "Overseer.app"
+    binaries:
+      - '#{appdir}/Overseer.app/Contents/MacOS/overseer'
+    completions:
+      bash: completions/overseer.bash
+      zsh: completions/overseer.zsh
+      fish: completions/overseer.fish
+    hooks:
+      post:
+        # A running daemon picks up the new version through a hot reload,
+        # which keeps its tunnels; under the login service launchd restarts
+        # it from the new bundle. Without a running daemon this is a no-op.
+        # Step arguments must be literals, hence the default appdir path; a
+        # relocated appdir only loses the automatic reload.
+        install_steps: |
+          run "/Applications/Overseer.app/Contents/MacOS/overseer", args: ["reload", "--quiet"], must_succeed: false
+    zap:
+      launchctl:
+        - dev.olrik.overseer
+      trash:
+        - ~/Library/LaunchAgents/dev.olrik.overseer.plist
+        - ~/Library/Logs/overseer.log
+    caveats: |
+      To start overseer at login and keep it running:
+        overseer service install
+
+      Before uninstalling overseer, remove the login service:
+        overseer service uninstall
 
 changelog:
   sort: asc
