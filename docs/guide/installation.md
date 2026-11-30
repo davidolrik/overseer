@@ -25,18 +25,41 @@ brew upgrade --cask overseer
 
 A running daemon is hot-reloaded into the new version, keeping its tunnels.
 
-::: warning Upgrading from the formula
-Versions before 2.10 were a Homebrew formula with a `brew services` job.
-Homebrew does not move an installed formula to a cask by itself, so do it once
-by hand:
+### Upgrading from the formula {#formula-to-cask}
 
-```sh
-brew services stop overseer
-brew uninstall overseer
-brew install --cask davidolrik/tap/overseer
-overseer service install
-```
+Versions before 2.11 were a Homebrew formula, started with `brew services`.
+Homebrew does not move an installed formula over to a cask by itself — `brew
+upgrade` just leaves the old version in place — so do it once by hand:
 
+1. Stop and remove the formula:
+
+   ```sh
+   brew services stop overseer
+   brew uninstall overseer
+   ```
+
+1. Install the cask and the login service:
+
+   ```sh
+   brew install --cask davidolrik/tap/overseer
+   overseer service install
+   ```
+
+1. If your companion scripts read other apps' data (for example `op`), grant
+   **Full Disk Access** to `/Applications/Overseer.app`. The grant you made for
+   the old binary was tied to its path and no longer applies; remove that
+   stale entry while you are there. See
+   [macOS permission prompts](/troubleshooting/macos-tcc-prompts).
+
+::: tip More than one overseer on the same Mac
+A mise install, a manual download and the cask can coexist: each is a
+complete `Overseer.app`, and macOS treats them as the same application, so
+permission grants apply to all of them. Two things decide which one actually
+runs. The first `overseer` on your `PATH` is the client you talk to, and the
+login service runs the executable `overseer service install` was invoked
+through — `overseer service status` shows which. Keep those two pointing at
+the same install, or `overseer version` will warn about a client and daemon
+that differ.
 :::
 
 ## mise {#mise}
