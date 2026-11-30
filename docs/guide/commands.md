@@ -44,7 +44,7 @@ overseer service status
 overseer service uninstall  # stop the daemon and remove the service
 ```
 
-Runs the daemon under the operating system's service manager instead of as a child of your shell. On macOS this is a LaunchAgent in your user session, listed under **System Settings → General → Login Items & Extensions** as "Overseer". `install` hands a running daemon over without disconnecting its tunnels, and `start`, `stop`, `restart` and `reload` keep working through the service manager afterwards. See [Installation](/guide/installation#service) for details.
+Runs the daemon under the operating system's service manager instead of as a child of your shell. On macOS this is a LaunchAgent in your user session, listed under **System Settings → General → Login Items & Extensions** as "Overseer". `install` hands a running daemon over without disconnecting its tunnels, and `start`, `stop`, `restart` and `reload` keep working through the service manager afterwards. The service runs through a link that follows the overseer you last started the daemon from, so after an upgrade `overseer reload` from the new install is all it takes. See [Installation](/guide/installation#service) for details.
 
 ## Tunnel Management
 

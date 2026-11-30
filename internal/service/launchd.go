@@ -89,6 +89,11 @@ func parseLaunchctlPrint(out string) State {
 		}
 		switch key {
 		case "state":
+			// Nested blocks (endpoints, event triggers) carry their own
+			// "state = active" lines; the job's state is the first one.
+			if st.Loaded {
+				continue
+			}
 			st.Loaded = true
 			st.Running = value == "running"
 		case "pid":

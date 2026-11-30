@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeLaunchctl records every launchctl invocation and answers from a script
@@ -16,10 +17,16 @@ type fakeLaunchctl struct {
 		out string
 		err error
 	}
+	// onCall, when set, sees every invocation before it is answered, so a
+	// test can change the script as the sequence progresses.
+	onCall func(args []string)
 }
 
 func (f *fakeLaunchctl) run(args ...string) (string, error) {
 	f.calls = append(f.calls, args)
+	if f.onCall != nil {
+		f.onCall(args)
+	}
 	if r, ok := f.replies[args[0]]; ok {
 		return r.out, r.err
 	}
@@ -43,12 +50,32 @@ func useFakes(t *testing.T) (home string, lc *fakeLaunchctl) {
 		err error
 	}{}}
 
-	oldHome, oldRun, oldUID := homeDir, runLaunchctl, currentUID
+	// Unless a test says otherwise, launchd knows no job: that is what
+	// `launchctl print` answers when nothing is loaded.
+	lc.replies["print"] = struct {
+		out string
+		err error
+	}{"Could not find service \"dev.olrik.overseer\" in domain for user gui: 501", errors.New("exit status 113")}
+
+	oldHome, oldRun, oldUID, oldPoll := homeDir, runLaunchctl, currentUID, bootoutPoll
 	homeDir = func() (string, error) { return home, nil }
 	runLaunchctl = lc.run
 	currentUID = func() int { return 501 }
-	t.Cleanup(func() { homeDir, runLaunchctl, currentUID = oldHome, oldRun, oldUID })
+	bootoutPoll = time.Millisecond
+	t.Cleanup(func() { homeDir, runLaunchctl, currentUID, bootoutPoll = oldHome, oldRun, oldUID, oldPoll })
 	return home, lc
+}
+
+// launchctlCommands lists the subcommands run, leaving out the `print` polls
+// Install uses to wait for a booted-out job.
+func (f *fakeLaunchctl) commands() []string {
+	var names []string
+	for _, c := range f.calls {
+		if c[0] != "print" {
+			names = append(names, c[0])
+		}
+	}
+	return names
 }
 
 func TestInstall_WritesPlistAndBootstrapsTheJob(t *testing.T) {
@@ -68,7 +95,7 @@ func TestInstall_WritesPlistAndBootstrapsTheJob(t *testing.T) {
 	}
 
 	want := []string{"bootout", "enable", "bootstrap"}
-	if got := lc.subcommands(); strings.Join(got, ",") != strings.Join(want, ",") {
+	if got := lc.commands(); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("launchctl calls = %v, want %v", got, want)
 	}
 	last := lc.calls[len(lc.calls)-1]
@@ -77,6 +104,65 @@ func TestInstall_WritesPlistAndBootstrapsTheJob(t *testing.T) {
 	}
 	if lc.calls[0][1] != "gui/501/"+Label {
 		t.Errorf("bootout target = %q, want gui/501/%s", lc.calls[0][1], Label)
+	}
+}
+
+func TestInstall_WaitsForTheOldJobToDisappearBeforeBootstrapping(t *testing.T) {
+	_, lc := useFakes(t)
+
+	// launchctl print keeps finding the job for a while after bootout, the
+	// way launchd behaves while the old daemon is still exiting.
+	prints := 0
+	lc.replies["print"] = struct {
+		out string
+		err error
+	}{"", nil}
+	lc.onCall = func(args []string) {
+		if args[0] == "print" {
+			prints++
+			if prints >= 3 {
+				lc.replies["print"] = struct {
+					out string
+					err error
+				}{"Could not find service", errors.New("exit status 113")}
+			}
+		}
+	}
+
+	if err := Install("/x/overseer"); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	got := lc.subcommands()
+	if got[0] != "bootout" || got[len(got)-1] != "bootstrap" {
+		t.Fatalf("launchctl calls = %v, want bootout first and bootstrap last", got)
+	}
+	if prints < 3 {
+		t.Errorf("bootstrap ran after %d print checks; it must wait until the job is gone", prints)
+	}
+}
+
+func TestInstall_RetriesABootstrapThatLaunchdRejectsTransiently(t *testing.T) {
+	_, lc := useFakes(t)
+
+	attempts := 0
+	lc.replies["bootstrap"] = struct {
+		out string
+		err error
+	}{"Bootstrap failed: 5: Input/output error", errors.New("exit status 5")}
+	lc.onCall = func(args []string) {
+		if args[0] == "bootstrap" {
+			attempts++
+			if attempts == 2 {
+				delete(lc.replies, "bootstrap")
+			}
+		}
+	}
+
+	if err := Install("/x/overseer"); err != nil {
+		t.Fatalf("Install should succeed once bootstrap stops failing: %v", err)
+	}
+	if attempts < 2 {
+		t.Errorf("bootstrap attempts = %d, want a retry", attempts)
 	}
 }
 

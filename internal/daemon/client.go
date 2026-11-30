@@ -274,6 +274,14 @@ func WaitForDaemonStop() error {
 // socket, and reports a daemon that died during startup.
 func LaunchDaemon(wait bool) error {
 	if st, err := service.Status(); err == nil && st.Loaded {
+		// The service follows a link; make it follow this overseer before
+		// asking for the start. A service still registered on a direct path
+		// is left as it is and only service install can move it.
+		if st.Program == service.ProgramLink(core.Config.ConfigPath) {
+			if err := AdoptServiceProgram(); err != nil {
+				slog.Warn(fmt.Sprintf("Could not point the service at this executable: %v", err))
+			}
+		}
 		if err := service.Start(); err != nil {
 			return fmt.Errorf("failed to start the daemon service: %w", err)
 		}
@@ -335,4 +343,16 @@ func WaitForDaemonReplacement(previousPID int) error {
 		}
 	}
 	return fmt.Errorf("no replacement daemon answered within %s", daemonReplacementTimeout)
+}
+
+// AdoptServiceProgram points the service's program link at the executable
+// this process was invoked through, so the daemon the service manager starts
+// next is this overseer. It is what lets an upgraded install take over the
+// service with a plain `overseer reload`.
+func AdoptServiceProgram() error {
+	exe, err := service.InvokedExecutable()
+	if err != nil {
+		return err
+	}
+	return service.PointProgramLink(service.ProgramLink(core.Config.ConfigPath), exe)
 }

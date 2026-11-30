@@ -5,6 +5,7 @@ import (
 	"log/slog"
 
 	"github.com/spf13/cobra"
+	"go.olrik.dev/overseer/internal/core"
 	"go.olrik.dev/overseer/internal/daemon"
 	"go.olrik.dev/overseer/internal/service"
 )
@@ -44,6 +45,19 @@ reconnected automatically based on security context rules.`,
 			}
 
 			previousPID, _ := daemon.DaemonPID()
+
+			// Under the service, the replacement is whatever the program link
+			// points at, so point it at this overseer first: that is how an
+			// upgraded install takes over with a plain reload.
+			if st, err := service.Status(); err == nil && st.Loaded {
+				if st.Program == service.ProgramLink(core.Config.ConfigPath) {
+					if err := daemon.AdoptServiceProgram(); err != nil && !quiet {
+						slog.Warn(fmt.Sprintf("Could not point the service at this executable: %v", err))
+					}
+				} else if !quiet {
+					slog.Warn(fmt.Sprintf("The service runs %s directly; run 'overseer service install' once so upgrades can be picked up with a reload", st.Program))
+				}
+			}
 
 			// Send RELOAD command to trigger state save before shutdown
 			_, err = daemon.SendCommand("RELOAD")

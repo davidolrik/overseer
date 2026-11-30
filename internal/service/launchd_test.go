@@ -62,8 +62,26 @@ const launchctlPrintRunning = `gui/501/dev.olrik.overseer = {
 	pid = 4242
 	last exit code = 75
 	runs = 3
+
+	event triggers = {
+		dev.olrik.overseer.launchd => {
+			state = active
+		}
+	}
+	endpoints = {
+		"dev.olrik.overseer" = {
+			state = active
+		}
+	}
 }
 `
+
+func TestParseLaunchctlPrint_NeverExited(t *testing.T) {
+	st := parseLaunchctlPrint("gui/501/dev.olrik.overseer = {\n\tstate = running\n\tpid = 7\n\tlast exit code = (never exited)\n}\n")
+	if !st.Running || st.PID != 7 || st.LastExitCode != 0 {
+		t.Errorf("State = %+v", st)
+	}
+}
 
 func TestParseLaunchctlPrint_RunningJob(t *testing.T) {
 	st := parseLaunchctlPrint(launchctlPrintRunning)

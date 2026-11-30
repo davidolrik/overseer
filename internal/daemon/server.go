@@ -42,6 +42,7 @@ type Daemon struct {
 	companionMgr  *CompanionManager // For managing companion scripts
 	database      *db.DB            // Database for logging
 	isRemote      bool              // Running on remote server (via SSH)
+	handover      bool              // The next termination signal is a handover: leave tunnels running
 	parentMonitor *ParentMonitor    // Monitors parent process in remote mode
 	ctx           context.Context   // Context for lifecycle management
 	cancelFunc    context.CancelFunc
@@ -356,6 +357,10 @@ func (d *Daemon) Run() {
 	// Graceful shutdown on SIGTERM/SIGINT
 	go func() {
 		<-shutdownChan
+		if d.terminationPreservesTunnels() {
+			slog.Info("Shutdown signal received during handover. Leaving tunnels running.")
+			d.exitPreservingTunnels(0)
+		}
 		slog.Info("Shutdown signal received. Closing all tunnels.")
 		d.shutdown()
 		if d.listener != nil {
@@ -510,65 +515,28 @@ func (d *Daemon) handleConnection(conn net.Conn) {
 	case "RELOAD":
 		// Hot reload: save tunnel, companion, and sensor state before stopping
 		slog.Info("Reload command received. Saving state for hot reload...")
-		if err := d.SaveTunnelState(); err != nil {
-			slog.Error("Failed to save tunnel state", "error", err)
+		if err := d.saveStateForHandover(); err != nil {
 			response.AddMessage(fmt.Sprintf("Failed to save tunnel state: %v", err), "ERROR")
 			conn.Write([]byte(response.ToJSON()))
 			return
 		}
-		if err := d.companionMgr.SaveCompanionState(); err != nil {
-			slog.Error("Failed to save companion state", "error", err)
-			// Non-fatal - continue with reload
-		}
-		if err := SaveSensorState(); err != nil {
-			slog.Error("Failed to save sensor state", "error", err)
-			// Non-fatal - continue with reload
-		}
-
-		slog.Info("State saved successfully")
 		response.AddMessage("State saved, shutting down for reload", "INFO")
-
 		// Send response before shutting down
 		conn.Write([]byte(response.ToJSON()))
-
-		// Hot reload shutdown: minimal cleanup WITHOUT killing tunnels
-		// Tunnels will survive due to Setsid and be adopted by new daemon
-		slog.Info("Shutting down for hot reload (preserving tunnels)...")
-
-		// Stop state orchestrator
-		stopStateOrchestrator()
-
-		// Cancel context to stop background tasks
-		if d.cancelFunc != nil {
-			d.cancelFunc()
+		// Under a service manager the exit status is what asks it for the new daemon.
+		d.exitPreservingTunnels(reloadExitCode(service.Managed()))
+	case "HANDOVER":
+		// The client is about to re-register the service, which makes the
+		// service manager terminate this daemon. Save state now and treat
+		// that termination like a reload, so the tunnels survive into the
+		// daemon the new registration starts.
+		slog.Info("Handover command received. Saving state; the next termination preserves tunnels")
+		if err := d.saveStateForHandover(); err != nil {
+			response.AddMessage(fmt.Sprintf("Failed to save tunnel state: %v", err), "ERROR")
+			break
 		}
-
-		// Log daemon stop event (but don't log tunnel disconnects - they're not disconnecting!)
-		if d.database != nil {
-			version := core.FormatVersion(core.Version)
-			tunnelCount := len(d.tunnels)
-			details := fmt.Sprintf("daemon stopped for hot reload - version: %s, PID: %d, preserved tunnels: %d", version, os.Getpid(), tunnelCount)
-			if err := d.database.LogDaemonEvent("reload", details); err != nil {
-				slog.Error("Failed to log daemon reload event", "error", err)
-			}
-
-			// Flush and close database
-			if err := d.database.Flush(); err != nil {
-				slog.Error("Failed to flush database during reload", "error", err)
-			}
-			if err := d.database.Close(); err != nil {
-				slog.Error("Failed to close database during reload", "error", err)
-			}
-		}
-
-		// Close listener to unblock Accept() loop
-		if d.listener != nil {
-			d.listener.Close()
-		}
-
-		// Exit WITHOUT killing tunnels/companions - they will be adopted by new daemon.
-		// Under a service manager the exit status is what asks it for that new daemon.
-		os.Exit(reloadExitCode(service.Managed()))
+		d.armHandover()
+		response.AddMessage("State saved; the next termination leaves tunnels running", "INFO")
 	case "STOP":
 		response = d.stopDaemon()
 		// Send response before shutting down

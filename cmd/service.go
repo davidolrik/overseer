@@ -4,11 +4,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
 
 	"github.com/spf13/cobra"
+	"go.olrik.dev/overseer/internal/core"
 	"go.olrik.dev/overseer/internal/daemon"
 	"go.olrik.dev/overseer/internal/service"
 )
@@ -41,22 +39,50 @@ func newServiceInstallCommand() *cobra.Command {
 		Short: "Install the daemon as a login service and start it",
 		Long: `Install the overseer daemon as a login service and start it.
 
-The service runs the overseer executable this command was invoked through, so
-run it from the overseer you want to keep: for a Homebrew install that is the
-overseer on your PATH. A daemon that is already running is handed over to the
-service without disconnecting its tunnels.`,
+The service runs overseer through a link that overseer keeps pointed at the
+executable the daemon was last started from, so run this from the overseer
+you want to keep: for a Homebrew install that is the overseer on your PATH.
+Later upgrades are picked up with 'overseer reload' from the new install.
+
+A daemon that is already running is handed over to the service without
+disconnecting its tunnels.`,
 		Args: cobra.NoArgs,
 		Run: func(cmd *cobra.Command, args []string) {
-			program, err := serviceProgram()
+			program, err := service.InvokedExecutable()
 			if err != nil {
 				slog.Error(fmt.Sprintf("Cannot determine the overseer executable: %v", err))
 				os.Exit(1)
 			}
+			link := service.ProgramLink(core.Config.ConfigPath)
+			if err := service.PointProgramLink(link, program); err != nil {
+				slog.Error(fmt.Sprintf("Cannot create the service's program link: %v", err))
+				os.Exit(1)
+			}
 
-			// A running daemon is asked to reload: it exits and leaves its
-			// tunnels running, and the daemon the service manager starts in
-			// its place adopts them.
-			if _, err := daemon.SendCommand("STATUS"); err == nil {
+			previousPID, _ := daemon.DaemonPID()
+			state, _ := service.Status()
+			_, running := daemon.SendCommand("STATUS")
+			switch {
+			case running == nil && state.Loaded:
+				// Re-registering a loaded job makes launchd terminate the
+				// daemon; HANDOVER makes it leave its tunnels for the daemon
+				// the new registration starts.
+				slog.Info("Re-registering the service (tunnels are preserved)...")
+				resp, err := daemon.SendCommand("HANDOVER")
+				if err != nil {
+					slog.Error(fmt.Sprintf("Failed to prepare the running daemon: %v", err))
+					os.Exit(1)
+				}
+				if len(resp.Messages) > 0 && resp.Messages[0].Status == "ERROR" {
+					// A daemon from before the handover command cannot keep its
+					// tunnels through re-registration; they reconnect under the
+					// new daemon according to the context rules.
+					slog.Warn("The running daemon predates handover support; its tunnels will be reconnected rather than preserved")
+				}
+			case running == nil:
+				// A daemon started by hand is asked to reload: it exits and
+				// leaves its tunnels running, and the daemon the service
+				// starts in its place adopts them.
 				slog.Info("Handing the running daemon over to the service (tunnels are preserved)...")
 				if _, err := daemon.SendCommand("RELOAD"); err != nil {
 					slog.Error(fmt.Sprintf("Failed to stop the running daemon: %v", err))
@@ -67,16 +93,16 @@ service without disconnecting its tunnels.`,
 				}
 			}
 
-			if err := service.Install(program); err != nil {
+			if err := service.Install(link); err != nil {
 				slog.Error(fmt.Sprintf("Failed to install service: %v", err))
 				os.Exit(1)
 			}
-			if err := daemon.WaitForDaemonSocket(); err != nil {
+			if err := daemon.WaitForDaemonReplacement(previousPID); err != nil {
 				slog.Error(fmt.Sprintf("Service installed, but the daemon did not start: %v", err))
 				slog.Error("Run 'overseer service status' and check the service log for details")
 				os.Exit(1)
 			}
-			slog.Info(fmt.Sprintf("Service installed; %s now runs as a login service", program))
+			slog.Info(fmt.Sprintf("Service installed; it runs %s", program))
 		},
 	}
 }
@@ -115,7 +141,7 @@ func newServiceStatusCommand() *cobra.Command {
 			case !st.Installed && !st.Loaded:
 				slog.Info("Service is not installed; run 'overseer service install' to run the daemon as a login service")
 			case st.Running:
-				slog.Info(fmt.Sprintf("Service is running (PID %d): %s", st.PID, st.Program))
+				slog.Info(fmt.Sprintf("Service is running (PID %d): %s", st.PID, describeProgram(st.Program)))
 			case st.Loaded:
 				slog.Info(fmt.Sprintf("Service is installed but the daemon is not running (last exit code %d); 'overseer start' starts it", st.LastExitCode))
 			default:
@@ -125,19 +151,11 @@ func newServiceStatusCommand() *cobra.Command {
 	}
 }
 
-// serviceProgram is the executable the service runs: overseer as it was
-// invoked, made absolute. Using the invoked path rather than the resolved one
-// means a stable symlink such as Homebrew's bin link is what the service
-// manager stores, and an upgrade that repoints the link is picked up by the
-// next restart.
-func serviceProgram() (string, error) {
-	program := os.Args[0]
-	if !strings.ContainsRune(program, os.PathSeparator) {
-		found, err := exec.LookPath(program)
-		if err != nil {
-			return "", err
-		}
-		program = found
+// describeProgram shows what the service actually runs: the program link
+// and, when it is one, where it currently points.
+func describeProgram(program string) string {
+	if target, err := os.Readlink(program); err == nil {
+		return fmt.Sprintf("%s -> %s", program, target)
 	}
-	return filepath.Abs(program)
+	return program
 }

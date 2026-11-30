@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // These indirections exist so the tests can run against a scratch home and a
@@ -72,13 +73,43 @@ func Install(program string) error {
 	// so a reinstall has to boot it out first. The error for a job that was
 	// never loaded is the expected case and is ignored.
 	runLaunchctl("bootout", target())
+	// bootout returns before the old daemon has finished exiting, and a
+	// bootstrap while the label still exists fails with an I/O error, so
+	// wait until launchd no longer knows the job.
+	waitForBootout()
 	// A job the user disabled earlier (launchctl disable, or the toggle in
 	// System Settings) stays disabled across bootstraps unless enabled again.
 	runLaunchctl("enable", target())
-	if out, err := runLaunchctl("bootstrap", domain(), path); err != nil {
-		return fmt.Errorf("launchctl bootstrap failed: %w: %s", err, out)
+	var out string
+	for attempt := 0; attempt < bootstrapAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(bootoutPoll * 10)
+		}
+		var err error
+		if out, err = runLaunchctl("bootstrap", domain(), path); err == nil {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("launchctl bootstrap failed: %s", out)
+}
+
+// bootoutPoll is the interval between checks for a booted-out job, and
+// bootstrapAttempts how often a rejected bootstrap is retried. Variables so
+// tests can run them quickly.
+var (
+	bootoutPoll       = 100 * time.Millisecond
+	bootstrapAttempts = 5
+)
+
+// waitForBootout returns once launchctl no longer finds the job, or after a
+// bounded wait.
+func waitForBootout() {
+	for range 50 {
+		if _, err := runLaunchctl("print", target()); err != nil {
+			return
+		}
+		time.Sleep(bootoutPoll)
+	}
 }
 
 // Uninstall stops the daemon, removes the job from launchd and deletes the

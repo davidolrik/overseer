@@ -151,9 +151,15 @@ overseer service status     # is it installed and running?
 overseer service uninstall  # stop the daemon and remove the service
 ```
 
-The service runs the `overseer` executable the install command was invoked
-through, so install it from the overseer you want to keep — for a Homebrew
-install that is the one on your `PATH`. The daemon's log is written to
+The service does not run a fixed executable. It runs through a link,
+`~/.config/overseer/bin/overseer`, that overseer points at the executable the
+daemon was last started from: `service install` sets it, and `overseer
+reload`, `restart` and `start` move it to the overseer they were run from. So
+after upgrading, whether through Homebrew, mise or a new download, a plain
+`overseer reload` from the new install moves the service over, tunnels
+included. Install the service from the overseer you want to keep — for a
+Homebrew install that is the one on your `PATH`. `overseer service status`
+shows where the link points. The daemon's log is written to
 `~/Library/Logs/overseer.log`.
 
 ## Next Steps
