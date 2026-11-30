@@ -103,6 +103,8 @@ archives:
         dst: Overseer.app/Contents/Info.plist
       - src: "./dist/app-{{ .Os }}-{{ .Arch }}/Overseer.app/Contents/PkgInfo"
         dst: Overseer.app/Contents/PkgInfo
+      - src: "./dist/app-{{ .Os }}-{{ .Arch }}/Overseer.app/Contents/Resources/*"
+        dst: Overseer.app/Contents/Resources
       - src: "./dist/app-{{ .Os }}-{{ .Arch }}/Overseer.app/Contents/_CodeSignature/*"
         dst: Overseer.app/Contents/_CodeSignature
       - src: "./dist/app-{{ .Os }}-{{ .Arch }}/Overseer.app/Contents/CodeResources*"

@@ -25,6 +25,7 @@ ARCH=$5
 SNAPSHOT=$6
 
 HERE=$(cd "$(dirname "$0")" && pwd)
+LOGO="$HERE/../../docs/public/overseer.png"
 APP=$(cd "$(dirname "$BINARY")/../.." && pwd)
 CONTENTS="$APP/Contents"
 DIST=$(cd "$(dirname "$APP")/.." && pwd)
@@ -42,6 +43,22 @@ cp "$HERE/Info.plist" "$CONTENTS/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$CONTENTS/Info.plist"
 plutil -replace CFBundleVersion -string "$BUNDLE_VERSION" "$CONTENTS/Info.plist"
 printf 'APPL????' >"$CONTENTS/PkgInfo"
+
+# The app icon is built from the project logo, the same image the
+# documentation uses, so there is one master. iconutil wants an .iconset
+# folder with fixed file names; sizes larger than the master are left out
+# rather than upscaled.
+ICONSET=$(mktemp -d)/Overseer.iconset
+mkdir -p "$ICONSET" "$CONTENTS/Resources"
+for size in 16 32 128 256 512; do
+	sips -z "$size" "$size" "$LOGO" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+	double=$((size * 2))
+	if [ "$double" -le 512 ]; then
+		sips -z "$double" "$double" "$LOGO" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+	fi
+done
+iconutil -c icns -o "$CONTENTS/Resources/Overseer.icns" "$ICONSET"
+rm -rf "$ICONSET"
 
 if [ -n "${CODESIGN_IDENTITY:-}" ]; then
 	# Releases are timestamped (notarization requires it); snapshot builds

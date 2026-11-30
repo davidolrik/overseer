@@ -20,6 +20,8 @@
 	<string>Overseer</string>
 	<key>CFBundleExecutable</key>
 	<string>overseer</string>
+	<key>CFBundleIconFile</key>
+	<string>Overseer</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>
