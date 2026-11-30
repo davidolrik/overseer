@@ -47,7 +47,10 @@ run = [
   "if [ -d .host/Overseer.app ]; then mv .host/Overseer.app .host/Overseer.app.old; fi; mv .host/Overseer.app.new .host/Overseer.app",
   "ln -sfn ../Overseer.app/Contents/MacOS/overseer .host/bin/overseer",
   "mise link --force 'github:davidolrik/overseer@host' '{{ config_root }}/.host'",
-  "mise use -g 'github:davidolrik/overseer@host'",
+  # The linked "host" version exists only on this machine, so it must stay out
+  # of the lockfile: with the lockfile on, `mise use` tries to resolve it for
+  # every locked platform and fails on the Linux ones.
+  "MISE_LOCKFILE=false mise use -g 'github:davidolrik/overseer@host'",
   # The reload starts the new daemon from the binary that runs it, so name the
   # host build outright instead of trusting PATH, which this task's shell
   # computed before `mise use` switched versions.
