@@ -742,3 +742,40 @@ func TestVerifyConnection_ForwardsSSHOutputUntilVerified(t *testing.T) {
 		t.Errorf("expected every line up to and including the one that verified the tunnel, and nothing after\n got: %q\nwant: %q", seen, want)
 	}
 }
+
+// A tunnel whose destination hop goes through an existing master on its own
+// ControlPath has joined someone else's connection as a slave: it never
+// authenticates, stays alive for as long as that master does, and owns
+// nothing. verifyConnection must fail it rather than wait forever for an
+// "Authenticated to" line that will never come.
+func TestVerifyConnection_JoiningOwnControlMasterFails(t *testing.T) {
+	quietLogger(t)
+	const controlPath = "/Users/djo/.ssh/control/jump__64242__djo"
+	d := setupDaemonForVerify(t, "slave")
+	d.tunnels["slave"] = Tunnel{Hostname: "slave", State: StateConnecting, ControlPath: controlPath}
+
+	r, w := io.Pipe()
+	result := make(chan error, 1)
+	go d.verifyConnection(r, "slave", result, nil)
+
+	go func() {
+		fmt.Fprintln(w, "debug1: auto-mux: Trying existing master at '"+controlPath+"'")
+		fmt.Fprintln(w, "debug1: Received 'info' extension")
+		fmt.Fprintln(w, "debug1: Requesting forwarding of local forward LOCALHOST:25000 -> socks")
+		fmt.Fprintln(w, "debug1: mux_client_request_session: master session id: 4")
+		// The slave stays alive: the pipe is deliberately left open.
+	}()
+
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("expected an error for a tunnel that joined a foreign master")
+		}
+		if !strings.Contains(err.Error(), "ControlMaster") {
+			t.Errorf("expected the error to name the ControlMaster, got %q", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("verifyConnection waited on a slave that will never authenticate")
+	}
+	w.Close()
+}

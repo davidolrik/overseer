@@ -801,16 +801,17 @@ func (d *Daemon) startTunnelStreaming(alias string, cliEnv map[string]string, st
 
 	// Mux conflict pre-check: a non-overseer ssh with ControlPersist may have
 	// left a live mux master bound to this alias. If we connected with
-	// ControlMaster=auto in that state we'd join as a slave and `-N` would
-	// exit immediately, so we handle the conflict up-front instead.
-	if pid, alive, err := checkMuxMaster(alias, d.sshConfigFile); err == nil && alive {
-		if !force {
+	// ControlMaster=auto in that state we'd join it as a slave: the forwards
+	// would belong to someone else's connection and die with it, so we handle
+	// the conflict up-front instead. A forced connect evicts the master, but
+	// does so right before spawning ssh (below) to keep the window in which
+	// another client can take the alias as short as possible.
+	if !force {
+		if pid, alive, err := checkMuxMaster(alias, d.sshConfigFile); err == nil && alive {
 			d.mu.Unlock()
 			reportMuxConflict(alias, pid, sendMessage)
 			return response
 		}
-		sendMessage(fmt.Sprintf("Evicting existing SSH ControlMaster for '%s' (pid %d)...", alias, pid), "INFO")
-		evictMuxMaster(alias, d.sshConfigFile)
 	}
 
 	// Start or restart companion scripts before establishing SSH tunnel
@@ -881,72 +882,6 @@ func (d *Daemon) startTunnelStreaming(alias string, cliEnv map[string]string, st
 
 	sshArgs := buildTunnelSSHArgs(alias, d.sshConfigFile, core.Config.SSH.ServerAliveInterval, core.Config.SSH.ServerAliveCountMax)
 
-	cmd := exec.Command("ssh", sshArgs...)
-	cmd.Env = os.Environ()
-
-	// Apply merged environment variables to SSH process
-	for k, v := range mergedEnv {
-		cmd.Env = append(cmd.Env, k+"="+v)
-	}
-
-	// Make tunnel process independent - survives daemon death (for hot reload)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setsid: true, // Create new session, detach from parent
-	}
-
-	// Capture stderr to monitor connection status
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		d.mu.Unlock()
-		sendMessage(fmt.Sprintf("Failed to create stderr pipe: %v", err), "ERROR")
-		return response
-	}
-
-	var token string
-	if hasPassword {
-		// Configure SSH to use overseer binary as askpass helper
-		token, err = keyring.ConfigureSSHAskpass(cmd, alias)
-		if err != nil {
-			d.mu.Unlock()
-			sendMessage(fmt.Sprintf("Failed to configure askpass: %v", err), "ERROR")
-			return response
-		}
-
-		// Store token for validation when askpass command calls back
-		d.askpassTokens[token] = alias
-	}
-
-	err = cmd.Start()
-	if err != nil {
-		if token != "" {
-			delete(d.askpassTokens, token)
-		}
-		d.mu.Unlock()
-		sendMessage(fmt.Sprintf("Failed to launch SSH process for '%s': %v", alias, err), "ERROR")
-		return response
-	}
-
-	now := time.Now()
-	d.tunnels[alias] = Tunnel{
-		Hostname:          alias,
-		Pid:               cmd.Process.Pid,
-		Cmd:               cmd,
-		StartDate:         now,
-		LastConnectedTime: now,
-		AskpassToken:      token,
-		RetryCount:        0,
-		AutoReconnect:     core.Config.SSH.ReconnectEnabled, // Use config value
-		State:             StateConnecting,                  // Initial state is connecting, updated to connected after verification
-		Environment:       mergedEnv,                         // Store environment for reconnection
-		JumpChain:         jumpChain,
-		ControlPath:       controlPath,
-	}
-	slog.Info(fmt.Sprintf("Attempting to start tunnel for '%s' (PID %d)", alias, cmd.Process.Pid))
-
-	// Unlock mutex before waiting for connection verification.
-	// We cannot use defer because the function continues executing after this unlock.
-	d.mu.Unlock()
-
 	// Wait for connection verification (indefinitely until success or failure).
 	// A streaming client gets ssh's own progress meanwhile; the automatic
 	// path has nobody watching, and the daemon log carries those lines anyway.
@@ -956,12 +891,120 @@ func (d *Daemon) startTunnelStreaming(alias string, cliEnv map[string]string, st
 			sendMessage("[ssh] "+line, "DEBUG")
 		}
 	}
-	connectionResult := make(chan error, 1)
-	go d.verifyConnection(stderrPipe, alias, connectionResult, onSSHLine)
 
-	// Wait for either success or failure - no timeout
-	err = <-connectionResult
-	if err != nil {
+	// A forced connect evicts whatever ControlMaster holds this alias and then
+	// races every client that was waiting on that master to become the new
+	// one. ssh only claims the control socket and binds its forwards after it
+	// has authenticated, so that window cannot be closed, only kept short and
+	// retried across: evict immediately before spawning, and when our ssh
+	// fails while a fresh master has taken the alias, evict that one too and
+	// spawn again, up to muxEvictAttempts times. d.mu is held at the top of
+	// every pass and released before verification.
+	var cmd *exec.Cmd
+	for attempt := 1; ; attempt++ {
+		if force {
+			if pid, alive, err := checkMuxMaster(alias, d.sshConfigFile); err == nil && alive {
+				sendMessage(fmt.Sprintf("Evicting existing SSH ControlMaster for '%s' (pid %d)...", alias, pid), "INFO")
+				evictMuxMaster(alias, d.sshConfigFile)
+			}
+		}
+
+		cmd = exec.Command("ssh", sshArgs...)
+		cmd.Env = os.Environ()
+
+		// Apply merged environment variables to SSH process
+		for k, v := range mergedEnv {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+
+		// Make tunnel process independent - survives daemon death (for hot reload)
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Setsid: true, // Create new session, detach from parent
+		}
+
+		// Capture stderr to monitor connection status
+		stderrPipe, err := cmd.StderrPipe()
+		if err != nil {
+			d.mu.Unlock()
+			sendMessage(fmt.Sprintf("Failed to create stderr pipe: %v", err), "ERROR")
+			return response
+		}
+
+		var token string
+		if hasPassword {
+			// Configure SSH to use overseer binary as askpass helper
+			token, err = keyring.ConfigureSSHAskpass(cmd, alias)
+			if err != nil {
+				d.mu.Unlock()
+				sendMessage(fmt.Sprintf("Failed to configure askpass: %v", err), "ERROR")
+				return response
+			}
+
+			// Store token for validation when askpass command calls back
+			d.askpassTokens[token] = alias
+		}
+
+		err = cmd.Start()
+		if err != nil {
+			if token != "" {
+				delete(d.askpassTokens, token)
+			}
+			d.mu.Unlock()
+			sendMessage(fmt.Sprintf("Failed to launch SSH process for '%s': %v", alias, err), "ERROR")
+			return response
+		}
+
+		now := time.Now()
+		d.tunnels[alias] = Tunnel{
+			Hostname:          alias,
+			Pid:               cmd.Process.Pid,
+			Cmd:               cmd,
+			StartDate:         now,
+			LastConnectedTime: now,
+			AskpassToken:      token,
+			RetryCount:        0,
+			AutoReconnect:     core.Config.SSH.ReconnectEnabled, // Use config value
+			State:             StateConnecting,                  // Initial state is connecting, updated to connected after verification
+			Environment:       mergedEnv,                         // Store environment for reconnection
+			JumpChain:         jumpChain,
+			ControlPath:       controlPath,
+		}
+		slog.Info(fmt.Sprintf("Attempting to start tunnel for '%s' (PID %d)", alias, cmd.Process.Pid))
+
+		// Unlock mutex before waiting for connection verification.
+		// We cannot use defer because the function continues executing after this unlock.
+		d.mu.Unlock()
+
+		connectionResult := make(chan error, 1)
+		go d.verifyConnection(stderrPipe, alias, connectionResult, onSSHLine)
+
+		// Wait for either success or failure - no timeout
+		err = <-connectionResult
+		if err == nil {
+			break
+		}
+
+		// Lost the race for the ControlMaster: a master that is not our
+		// process now holds this alias. Clean up our ssh and go round again.
+		if force && attempt < muxEvictAttempts {
+			if pid, alive, checkErr := checkMuxMaster(alias, d.sshConfigFile); checkErr == nil && alive && pid != cmd.Process.Pid {
+				message := fmt.Sprintf("Tunnel '%s' lost its ControlMaster to pid %d while connecting (%v); evicting it and retrying (attempt %d/%d)...",
+					alias, pid, err, attempt+1, muxEvictAttempts)
+				slog.Warn(message)
+				sendMessage(message, "WARN")
+
+				d.mu.Lock()
+				if tunnel, exists := d.tunnels[alias]; exists {
+					tunnel.Cmd.Process.Kill()
+					if tunnel.AskpassToken != "" {
+						delete(d.askpassTokens, tunnel.AskpassToken)
+					}
+					delete(d.tunnels, alias)
+				}
+				continue
+			}
+		}
+
 		d.reportConnectFailure(alias, mergedEnv, err, sendMessage)
 
 		// Log to database
@@ -1193,6 +1236,7 @@ func (d *Daemon) startTunnelWhenIPReady(alias, ctx string) {
 
 // monitorTunnel watches a tunnel process and handles reconnection with exponential backoff
 func (d *Daemon) monitorTunnel(alias string) {
+monitor:
 	for {
 		// Wait for the current process to exit
 		d.mu.Lock()
@@ -1366,8 +1410,6 @@ func (d *Daemon) monitorTunnel(alias string) {
 		// Check if a password is stored for this alias
 		hasPassword := keyring.HasPassword(alias)
 
-		newCmd := d.buildReconnectCmd(alias, tunnel.Environment)
-
 		// reconnectEnv mirrors what buildReconnectCmd merged into the
 		// command env, so we can pass it to reportConnectFailure on
 		// verification failure for accurate diagnostics.
@@ -1381,56 +1423,100 @@ func (d *Daemon) monitorTunnel(alias string) {
 			reconnectEnv[k] = v
 		}
 
-		// Capture stderr to monitor connection status
-		stderrPipe, err := newCmd.StderrPipe()
-		if err != nil {
-			slog.Error(fmt.Sprintf("Failed to create stderr pipe for reconnection: %v", err))
-			delete(d.tunnels, alias)
-			d.mu.Unlock()
-			return
-		}
+		// When the tunnel dropped, the clients multiplexed through it lost
+		// their master and reconnect on their own; one of them becomes the
+		// new ControlMaster for this alias within a second or two. A
+		// reconnect is non-interactive, so like startTunnel it always evicts
+		// that master, immediately before spawning, and when another client
+		// takes the alias before our ssh has authenticated it evicts that one
+		// too and spawns again, up to muxEvictAttempts times. Losing that
+		// race is retried here rather than counted as a failed attempt, so
+		// it neither consumes a retry nor grows the backoff. d.mu is held at
+		// the top of every pass and released before verification.
+		var newCmd *exec.Cmd
+		for muxAttempt := 1; ; muxAttempt++ {
+			if pid, alive, checkErr := checkMuxMaster(alias, d.sshConfigFile); checkErr == nil && alive {
+				slog.Info("Evicting existing SSH ControlMaster before reconnect", "alias", alias, "pid", pid)
+				evictMuxMaster(alias, d.sshConfigFile)
+			}
 
-		var token string
-		if hasPassword {
-			token, err = keyring.ConfigureSSHAskpass(newCmd, alias)
+			newCmd = d.buildReconnectCmd(alias, tunnel.Environment)
+
+			// Capture stderr to monitor connection status
+			stderrPipe, err := newCmd.StderrPipe()
 			if err != nil {
-				slog.Error(fmt.Sprintf("Failed to configure askpass for reconnection: %v", err))
+				slog.Error(fmt.Sprintf("Failed to create stderr pipe for reconnection: %v", err))
 				delete(d.tunnels, alias)
 				d.mu.Unlock()
 				return
 			}
-			d.askpassTokens[token] = alias
-		}
 
-		err = newCmd.Start()
-		if err != nil {
-			if token != "" {
-				delete(d.askpassTokens, token)
+			var token string
+			if hasPassword {
+				token, err = keyring.ConfigureSSHAskpass(newCmd, alias)
+				if err != nil {
+					slog.Error(fmt.Sprintf("Failed to configure askpass for reconnection: %v", err))
+					delete(d.tunnels, alias)
+					d.mu.Unlock()
+					return
+				}
+				d.askpassTokens[token] = alias
 			}
-			slog.Error(fmt.Sprintf("Failed to launch SSH process for reconnection: %v", err))
-			// Continue the loop to retry again
-			tunnel.Cmd = nil // Mark as failed
+
+			err = newCmd.Start()
+			if err != nil {
+				if token != "" {
+					delete(d.askpassTokens, token)
+				}
+				slog.Error(fmt.Sprintf("Failed to launch SSH process for reconnection: %v", err))
+				// Continue the loop to retry again
+				tunnel.Cmd = nil // Mark as failed
+				d.tunnels[alias] = tunnel
+				d.mu.Unlock()
+				continue monitor
+			}
+
+			// Update tunnel info
+			tunnel.Pid = newCmd.Process.Pid
+			tunnel.Cmd = newCmd
+			tunnel.AskpassToken = token
+			tunnel.State = StateReconnecting // Still reconnecting until verified
 			d.tunnels[alias] = tunnel
+
+			slog.Info(fmt.Sprintf("Reconnection attempt started for '%s' (PID %d)", alias, newCmd.Process.Pid))
 			d.mu.Unlock()
-			continue
-		}
 
-		// Update tunnel info
-		tunnel.Pid = newCmd.Process.Pid
-		tunnel.Cmd = newCmd
-		tunnel.AskpassToken = token
-		tunnel.State = StateReconnecting // Still reconnecting until verified
-		d.tunnels[alias] = tunnel
+			// Wait for connection verification
+			connectionResult := make(chan error, 1)
+			go d.verifyConnection(stderrPipe, alias, connectionResult, nil)
 
-		slog.Info(fmt.Sprintf("Reconnection attempt started for '%s' (PID %d)", alias, newCmd.Process.Pid))
-		d.mu.Unlock()
+			err = <-connectionResult
+			if err == nil {
+				break
+			}
 
-		// Wait for connection verification
-		connectionResult := make(chan error, 1)
-		go d.verifyConnection(stderrPipe, alias, connectionResult, nil)
+			// Lost the race for the ControlMaster: a master that is not our
+			// process now holds this alias. Clean up our ssh and go round again.
+			if muxAttempt < muxEvictAttempts {
+				if pid, alive, checkErr := checkMuxMaster(alias, d.sshConfigFile); checkErr == nil && alive && pid != newCmd.Process.Pid {
+					slog.Warn(fmt.Sprintf("Tunnel '%s' lost its ControlMaster to pid %d while reconnecting (%v); evicting it and retrying (attempt %d/%d)...",
+						alias, pid, err, muxAttempt+1, muxEvictAttempts))
+					newCmd.Process.Kill()
 
-		err = <-connectionResult
-		if err != nil {
+					d.mu.Lock()
+					if t, exists := d.tunnels[alias]; !exists || t.Cmd != newCmd {
+						slog.Info("Tunnel was replaced during reconnect verification, aborting",
+							"alias", alias)
+						d.mu.Unlock()
+						return
+					}
+					if token != "" {
+						delete(d.askpassTokens, token)
+					}
+					continue
+				}
+			}
+
 			// Port-conflict diagnostics (slog only — no client stream on reconnect).
 			d.reportConnectFailure(alias, reconnectEnv, err, nil)
 
@@ -1454,7 +1540,7 @@ func (d *Daemon) monitorTunnel(alias string) {
 				return
 			}
 			d.mu.Unlock()
-			continue
+			continue monitor
 		}
 
 		// Success! Reset retry count, update state, reset connection time, and increment total reconnects
@@ -1797,11 +1883,21 @@ func (d *Daemon) verifyConnection(stderr io.ReadCloser, alias string, result cha
 		} else if strings.Contains(line, "mux_client_request_") && strings.Contains(line, "master session id") {
 			hopAuths = append(hopAuths, HopAuth{Reused: true, ControlPath: lastMuxMaster})
 			d.mu.Lock()
-			if t, exists := d.tunnels[alias]; exists {
+			t, exists := d.tunnels[alias]
+			if exists {
 				t.HopAuths = append([]HopAuth(nil), hopAuths...)
 				d.tunnels[alias] = t
 			}
 			d.mu.Unlock()
+			// A hop through a master on this tunnel's own ControlPath is not
+			// a jump host being reused: it is the tunnel itself riding on
+			// someone else's connection. Such a slave never authenticates and
+			// never prints the lines below, and its forwards die with that
+			// master, so fail now instead of waiting on it forever.
+			if exists && lastMuxMaster != "" && lastMuxMaster == t.ControlPath {
+				result <- fmt.Errorf("joined an existing SSH ControlMaster at %s instead of opening its own connection", lastMuxMaster)
+				return
+			}
 			lastMuxMaster = ""
 		}
 
@@ -3195,121 +3291,140 @@ func (d *Daemon) monitorAdoptedTunnel(alias string, pid int) {
 				// Get max retries from config
 				maxRetries := core.Config.SSH.MaxRetries
 
-				// Check if auto-reconnect is enabled and we haven't exceeded max retries
-				if !tunnel.AutoReconnect || tunnel.RetryCount >= maxRetries {
-					// Clean up and don't reconnect
-					delete(d.tunnels, alias)
+				// Reconnect with backoff until it succeeds or the retries run
+				// out, the same as monitorTunnel does for a tunnel this daemon
+				// started itself. A failed startTunnel leaves nothing behind to
+				// retry, so this loop is the only thing that keeps trying.
+				// d.mu is held at the top of every pass.
+				for {
+					// Check if auto-reconnect is enabled and we haven't exceeded max retries
+					if !tunnel.AutoReconnect || tunnel.RetryCount >= maxRetries {
+						// Clean up and don't reconnect
+						delete(d.tunnels, alias)
 
-					if tunnel.RetryCount >= maxRetries {
-						slog.Info("Adopted tunnel exceeded max retry attempts, giving up",
-							"alias", alias,
-							"max_retries", maxRetries)
+						if tunnel.RetryCount >= maxRetries {
+							slog.Info("Adopted tunnel exceeded max retry attempts, giving up",
+								"alias", alias,
+								"max_retries", maxRetries)
 
-						if d.database != nil {
-							details := fmt.Sprintf("Max retries (%d) exceeded", maxRetries)
-							d.database.LogTunnelEvent(alias, "max_retries_exceeded", details)
+							if d.database != nil {
+								details := fmt.Sprintf("Max retries (%d) exceeded", maxRetries)
+								d.database.LogTunnelEvent(alias, "max_retries_exceeded", details)
+							}
+						} else {
+							slog.Info("Adopted tunnel auto-reconnect disabled, not reconnecting", "alias", alias)
 						}
-					} else {
-						slog.Info("Adopted tunnel auto-reconnect disabled, not reconnecting", "alias", alias)
+
+						d.mu.Unlock()
+						return
 					}
 
-					d.mu.Unlock()
-					return
-				}
+					// Check if we're online before attempting reconnection
+					isOnline := d.checkOnlineStatus()
+					if !isOnline {
+						slog.Info("Adopted tunnel not reconnecting - currently offline",
+							"alias", alias)
+						d.mu.Unlock()
+						return
+					}
 
-				// Check if we're online before attempting reconnection
-				isOnline := d.checkOnlineStatus()
-				if !isOnline {
-					slog.Info("Adopted tunnel not reconnecting - currently offline",
-						"alias", alias)
-					d.mu.Unlock()
-					return
-				}
+					// Calculate backoff delay
+					backoff := calculateBackoff(tunnel.RetryCount)
+					tunnel.RetryCount++
+					tunnel.LastRetryTime = time.Now()
+					tunnel.State = StateReconnecting
+					tunnel.NextRetryTime = time.Now().Add(backoff)
 
-				// Calculate backoff delay
-				backoff := calculateBackoff(tunnel.RetryCount)
-				tunnel.RetryCount++
-				tunnel.LastRetryTime = time.Now()
-				tunnel.State = StateReconnecting
-				tunnel.NextRetryTime = time.Now().Add(backoff)
-
-				slog.Info("Adopted tunnel will reconnect after backoff",
-					"alias", alias,
-					"backoff", backoff,
-					"attempt", tunnel.RetryCount,
-					"max_retries", maxRetries)
-
-				// Update tunnel state
-				d.tunnels[alias] = tunnel
-				d.mu.Unlock()
-
-				// Wait for backoff period
-				time.Sleep(backoff)
-
-				// Attempt to reconnect
-				slog.Info("Attempting to reconnect adopted tunnel",
-					"alias", alias,
-					"attempt", tunnel.RetryCount,
-					"max_retries", maxRetries)
-
-				d.mu.Lock()
-				// Check if tunnel still exists (might have been manually stopped during backoff)
-				tunnel, exists = d.tunnels[alias]
-				if !exists {
-					d.mu.Unlock()
-					return
-				}
-
-				// Check if tunnel was replaced during backoff (e.g., by a context change)
-				if tunnel.Pid != pid {
-					slog.Info("Adopted tunnel was replaced during reconnect backoff, aborting",
+					slog.Info("Adopted tunnel will reconnect after backoff",
 						"alias", alias,
-						"original_pid", pid,
-						"current_pid", tunnel.Pid)
+						"backoff", backoff,
+						"attempt", tunnel.RetryCount,
+						"max_retries", maxRetries)
+
+					// Update tunnel state
+					d.tunnels[alias] = tunnel
 					d.mu.Unlock()
-					return
-				}
 
-				// Check if we're still online
-				if !d.checkOnlineStatus() {
-					slog.Info("Adopted tunnel reconnection cancelled - went offline during backoff",
-						"alias", alias)
-					d.mu.Unlock()
-					return
-				}
+					// Wait for backoff period
+					time.Sleep(backoff)
 
-				// Remove tunnel from map before calling startTunnel()
-				// startTunnel() will create a fresh entry with proper monitoring
-				// Preserve environment from the existing tunnel
-				env := tunnel.Environment
-				delete(d.tunnels, alias)
-				d.mu.Unlock()
+					// Attempt to reconnect
+					slog.Info("Attempting to reconnect adopted tunnel",
+						"alias", alias,
+						"attempt", tunnel.RetryCount,
+						"max_retries", maxRetries)
 
-				// Start the tunnel (this creates a new SSH process)
-				response := d.startTunnel(alias, env)
-
-				// Check if reconnection succeeded
-				hasError := false
-				for _, msg := range response.Messages {
-					if msg.Status == "ERROR" {
-						slog.Error("Adopted tunnel reconnection failed",
-							"alias", alias,
-							"error", msg.Message)
-						hasError = true
+					d.mu.Lock()
+					// Check if tunnel still exists (might have been manually stopped during backoff)
+					tunnel, exists = d.tunnels[alias]
+					if !exists {
+						d.mu.Unlock()
+						return
 					}
-				}
 
-				if hasError {
-					// The tunnel monitoring goroutine spawned by startTunnel will handle
-					// further retries, so we exit this adopted tunnel monitor
-					return
-				}
+					// Check if tunnel was replaced during backoff (e.g., by a context change)
+					if tunnel.Pid != pid {
+						slog.Info("Adopted tunnel was replaced during reconnect backoff, aborting",
+							"alias", alias,
+							"original_pid", pid,
+							"current_pid", tunnel.Pid)
+						d.mu.Unlock()
+						return
+					}
 
-				// Successfully reconnected - exit this monitor since the new tunnel
-				// will have its own monitoring goroutine
-				slog.Info("Adopted tunnel successfully reconnected",
-					"alias", alias)
-				return
+					// Check if we're still online
+					if !d.checkOnlineStatus() {
+						slog.Info("Adopted tunnel reconnection cancelled - went offline during backoff",
+							"alias", alias)
+						d.mu.Unlock()
+						return
+					}
+
+					// Remove tunnel from map before calling startTunnel()
+					// startTunnel() will create a fresh entry with proper monitoring
+					// Preserve environment from the existing tunnel
+					env := tunnel.Environment
+					delete(d.tunnels, alias)
+					d.mu.Unlock()
+
+					// Start the tunnel (this creates a new SSH process)
+					response := d.startTunnel(alias, env)
+
+					// Check if reconnection succeeded
+					hasError := false
+					for _, msg := range response.Messages {
+						if msg.Status == "ERROR" {
+							slog.Error("Adopted tunnel reconnection failed",
+								"alias", alias,
+								"error", msg.Message)
+							hasError = true
+						}
+					}
+
+					if !hasError {
+						// Successfully reconnected - exit this monitor since the new tunnel
+						// will have its own monitoring goroutine
+						slog.Info("Adopted tunnel successfully reconnected",
+							"alias", alias)
+						return
+					}
+
+					// startTunnel removed the entry it failed to connect. Put ours
+					// back, still carrying the retry count, so the tunnel stays
+					// visible as reconnecting and the next pass can back off and
+					// try again. If something else (a manual connect, a context
+					// change) has taken the alias meanwhile, its own monitor owns
+					// the tunnel now.
+					d.mu.Lock()
+					if _, exists := d.tunnels[alias]; exists {
+						slog.Info("Adopted tunnel was replaced during reconnect, aborting",
+							"alias", alias)
+						d.mu.Unlock()
+						return
+					}
+					tunnel.State = StateDisconnected
+					d.tunnels[alias] = tunnel
+				}
 			}
 		}
 	}

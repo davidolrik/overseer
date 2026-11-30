@@ -18,6 +18,15 @@ import (
 // misbehaving master from blocking tunnel startup.
 const muxCheckTimeout = 2 * time.Second
 
+// muxEvictAttempts bounds how many times a forced connect spawns ssh when
+// each attempt finds that another client became ControlMaster for the alias
+// in the gap between our eviction and our own ssh authenticating. Clients
+// that lost their master (ProxyJump users, ControlMaster auto sessions)
+// reconnect within a second or two and can win that race once; winning it
+// repeatedly against an immediate respawn is unlikely, so three attempts
+// settle it without letting a forced connect loop for long.
+const muxEvictAttempts = 3
+
 // ANSI escapes for highlighting the conflicting master's PID. Bold red draws
 // the eye to the actionable datum the user needs in order to `kill -s …` it
 // or run `ssh -O exit`. The rest of the line and the process tree stay in
