@@ -114,3 +114,12 @@ func TestParseLaunchctlPrint_LoadedButNotRunning(t *testing.T) {
 		t.Errorf("PID = %d, want 0", st.PID)
 	}
 }
+
+// launchd names well-known exit codes after the number ("75: EX_TEMPFAIL");
+// the number is what callers compare against.
+func TestParseLaunchctlPrint_NamedExitCode(t *testing.T) {
+	st := parseLaunchctlPrint("gui/501/dev.olrik.overseer = {\n\tstate = not running\n\tprogram = /x/overseer\n\tlast exit code = 75: EX_TEMPFAIL\n}\n")
+	if st.LastExitCode != 75 {
+		t.Errorf("LastExitCode = %d, want 75", st.LastExitCode)
+	}
+}

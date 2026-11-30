@@ -101,7 +101,9 @@ func parseLaunchctlPrint(out string) State {
 		case "program":
 			st.Program = value
 		case "last exit code":
-			st.LastExitCode, _ = strconv.Atoi(value)
+			// Well-known codes are named after the number: "75: EX_TEMPFAIL".
+			code, _, _ := strings.Cut(value, ":")
+			st.LastExitCode, _ = strconv.Atoi(code)
 		}
 	}
 	if !st.Running {
