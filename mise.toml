@@ -63,7 +63,14 @@ run = [
 description = "🏠 Go back to the released overseer on this host"
 run = [
   "mise use -g 'github:davidolrik/overseer@latest'",
-  "\"$(mise where 'github:davidolrik/overseer@latest')/overseer\" reload",
+  # Release installs have the same layout as .host/: the executable lives in
+  # the bundle, reached through bin/overseer. The login service runs the daemon
+  # through ~/.config/overseer/bin/overseer, a link that a reload from an
+  # overseer of 2.12 or later points at itself; releases before that leave it
+  # on the host build, so point it at the release here. The replacement daemon
+  # the reload starts follows the link.
+  "mkdir -p \"$HOME/.config/overseer/bin\" && ln -sfn \"$(mise where 'github:davidolrik/overseer@latest')/bin/overseer\" \"$HOME/.config/overseer/bin/overseer\"",
+  "\"$(mise where 'github:davidolrik/overseer@latest')/bin/overseer\" reload",
 ]
 
 [tasks."build:snapshot"]
