@@ -39,6 +39,17 @@ case "$APP" in
 	;;
 esac
 
+# A release that is not signed and notarized would be stopped by Gatekeeper
+# on every machine Homebrew installs it on (the cask download is quarantined),
+# so a release build without the credentials is refused outright. Snapshots
+# are local and may skip both.
+if [ "$SNAPSHOT" != "true" ]; then
+	if [ -z "${CODESIGN_IDENTITY:-}" ] || [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_APP_PASSWORD:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ]; then
+		echo "bundle.sh: release builds must be signed and notarized; set CODESIGN_IDENTITY, APPLE_ID, APPLE_APP_PASSWORD and APPLE_TEAM_ID" >&2
+		exit 1
+	fi
+fi
+
 cp "$HERE/Info.plist" "$CONTENTS/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$CONTENTS/Info.plist"
 plutil -replace CFBundleVersion -string "$BUNDLE_VERSION" "$CONTENTS/Info.plist"
