@@ -1057,6 +1057,60 @@ exports {}
 	})
 }
 
+func TestLoadConfig_PublicIPSource(t *testing.T) {
+	t.Run("defaults to tcp", func(t *testing.T) {
+		config, err := loadTestConfig(t, `verbose = 0`)
+		if err != nil {
+			t.Fatalf("Failed to load: %v", err)
+		}
+		if config.PublicIPSource != "tcp" {
+			t.Errorf("expected public_ip_source='tcp' (default), got %q", config.PublicIPSource)
+		}
+	})
+
+	t.Run("dns", func(t *testing.T) {
+		config, err := loadTestConfig(t, `
+verbose = 0
+public_ip_source = "dns"
+`)
+		if err != nil {
+			t.Fatalf("Failed to load: %v", err)
+		}
+		if config.PublicIPSource != "dns" {
+			t.Errorf("expected public_ip_source='dns', got %q", config.PublicIPSource)
+		}
+	})
+
+	t.Run("anything else is rejected", func(t *testing.T) {
+		_, err := loadTestConfig(t, `
+verbose = 0
+public_ip_source = "http"
+`)
+		if err == nil {
+			t.Fatal("expected an error for an unknown public_ip_source")
+		}
+		if !strings.Contains(err.Error(), "public_ip_source") {
+			t.Errorf("expected the error to name the setting, got: %v", err)
+		}
+	})
+}
+
+func TestMergeHCLConfig_PublicIPSourceLastNonEmptyWins(t *testing.T) {
+	dst := &hclConfig{PublicIPSource: "dns"}
+	if err := mergeHCLConfig(dst, &hclConfig{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if dst.PublicIPSource != "dns" {
+		t.Errorf("expected an unset source to leave 'dns' alone, got %q", dst.PublicIPSource)
+	}
+	if err := mergeHCLConfig(dst, &hclConfig{PublicIPSource: "tcp"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if dst.PublicIPSource != "tcp" {
+		t.Errorf("expected the later file to win, got %q", dst.PublicIPSource)
+	}
+}
+
 func TestLoadConfig_CompanionSettings(t *testing.T) {
 	t.Run("custom history size", func(t *testing.T) {
 		config, err := loadTestConfig(t, `

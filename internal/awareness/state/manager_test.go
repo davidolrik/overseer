@@ -182,6 +182,45 @@ func TestStateManager_IPReadingsInSnapshot(t *testing.T) {
 	}
 }
 
+// The per-source public IPv4 readings are state in their own right: they are
+// exported so SSH configs can see both egress addresses on a split network,
+// so a change in either must reach the effects processor.
+func TestStateManager_PerSourcePublicIPv4InSnapshot(t *testing.T) {
+	m := NewStateManager(ManagerConfig{
+		Logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})),
+	})
+	m.Start()
+	defer m.Stop()
+
+	for sensor, ip := range map[string]string{
+		"public_ipv4_tcp": "1.2.3.4",
+		"public_ipv4_dns": "5.6.7.8",
+	} {
+		m.Readings() <- SensorReading{
+			Sensor:    sensor,
+			Timestamp: time.Now(),
+			IP:        net.ParseIP(ip),
+		}
+
+		select {
+		case tr := <-m.Transitions():
+			if len(tr.ChangedFields) != 1 || tr.ChangedFields[0] != sensor[len("public_"):] {
+				t.Errorf("expected changed field for %s, got %v", sensor, tr.ChangedFields)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s transition", sensor)
+		}
+	}
+
+	state := m.GetCurrentState()
+	if state.PublicIPv4TCP == nil || state.PublicIPv4TCP.String() != "1.2.3.4" {
+		t.Errorf("expected PublicIPv4TCP=1.2.3.4, got %v", state.PublicIPv4TCP)
+	}
+	if state.PublicIPv4DNS == nil || state.PublicIPv4DNS.String() != "5.6.7.8" {
+		t.Errorf("expected PublicIPv4DNS=5.6.7.8, got %v", state.PublicIPv4DNS)
+	}
+}
+
 func TestStateManager_DuplicateReadingNoStateTransition(t *testing.T) {
 	m := NewStateManager(ManagerConfig{
 		Logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})),
@@ -547,6 +586,18 @@ func TestDetectChanges(t *testing.T) {
 			old:     StateSnapshot{LocalIPv4: net.ParseIP("192.168.1.1")},
 			new:     StateSnapshot{LocalIPv4: net.ParseIP("10.0.0.1")},
 			changed: []string{"local_ipv4"},
+		},
+		{
+			name:    "ipv4_tcp changed",
+			old:     StateSnapshot{PublicIPv4TCP: net.ParseIP("1.2.3.4")},
+			new:     StateSnapshot{PublicIPv4TCP: net.ParseIP("5.6.7.8")},
+			changed: []string{"ipv4_tcp"},
+		},
+		{
+			name:    "ipv4_dns changed",
+			old:     StateSnapshot{PublicIPv4DNS: net.ParseIP("1.2.3.4")},
+			new:     StateSnapshot{PublicIPv4DNS: net.ParseIP("5.6.7.8")},
+			changed: []string{"ipv4_dns"},
 		},
 		{
 			name: "multiple changes",

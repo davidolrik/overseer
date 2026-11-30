@@ -95,7 +95,14 @@ When the daemon is running, changes to files in `config.d/` trigger an automatic
 ```hcl
 # Verbosity level (0=quiet, 1=normal, 2=verbose, 3=debug)
 verbose = 0
+
+# Which detection source is reported as the public IP: "tcp" (default) or "dns"
+public_ip_source = "tcp"
 ```
+
+The public IP is asked of several HTTP "what's my IP" services (over TCP) and several DNS resolvers (over UDP) at the same time. On most networks both see the same address. On carrier-grade NAT, NAT64 and multi-WAN networks, TCP and UDP flows can leave through different addresses, in which case overseer keeps both: `public_ipv4` carries the one from the preferred source, while `public_ipv4_tcp` and `public_ipv4_dns` always carry each source's own view. TCP is the default because it is the address an SSH server sees you arrive from. When the preferred source has no answer, the other source stands in only if the two have not been seen disagreeing on this network and it has not just changed address itself; otherwise the public IP is reported as unknown rather than as an address the preferred source would never have given.
+
+The HTTP services are reached by hostname. Overseer remembers the addresses each hostname last resolved to and dials those when the system resolver fails or stalls, which is common in the first minute after joining a network, so the TCP answer is not held hostage by a resolver that has not come up yet. The remembered addresses are kept in `host_cache.json` next to your configuration and survive restarts and reboots. Deleting the file is harmless; it is rebuilt from the next successful lookup.
 
 ## Global Environment
 
@@ -167,12 +174,15 @@ All values shown are the defaults. You only need to include settings you want to
 
 Overseer detects your network environment through sensors:
 
-| Sensor        | Type    | Description                                          |
-| ------------- | ------- | ---------------------------------------------------- |
-| `public_ipv4` | string  | Public IPv4 address (HTTP/DNS majority consensus)    |
-| `public_ipv6` | string  | Public IPv6 /64 prefix (privacy extensions ignored)  |
-| `local_ipv4`  | string  | Local LAN IPv4 address                               |
-| `online`      | boolean | Network connectivity (TCP probe to well-known hosts) |
+| Sensor                               | Type    | Description                                                            |
+| ------------------------------------ | ------- | ---------------------------------------------------------------------- |
+| `public_ipv4`                        | string  | Public IPv4 address from the preferred source (see `public_ip_source`) |
+| `public_ipv4_tcp`                    | string  | Public IPv4 address as the HTTP services see it (majority consensus)   |
+| `public_ipv4_dns`                    | string  | Public IPv4 address as the DNS resolvers see it (majority consensus)   |
+| `public_ipv6`                        | string  | Public IPv6 /64 prefix (privacy extensions ignored)                    |
+| `public_ipv6_tcp`, `public_ipv6_dns` | string  | Per-source IPv6 /64 prefixes                                           |
+| `local_ipv4`                         | string  | Local LAN IPv4 address                                                 |
+| `online`                             | boolean | Network connectivity (TCP probe to well-known hosts)                   |
 
 Use these sensor names in `conditions` blocks to match your network.
 
@@ -422,7 +432,9 @@ The `dotenv` file includes these built-in variables:
 | `OVERSEER_LOCATION`              | Current location name                         |
 | `OVERSEER_LOCATION_DISPLAY_NAME` | Location display name                         |
 | `OVERSEER_PUBLIC_IP`             | Preferred public IP (based on `preferred_ip`) |
-| `OVERSEER_PUBLIC_IPV4`           | Public IPv4 address                           |
+| `OVERSEER_PUBLIC_IPV4`           | Public IPv4 address (preferred source)        |
+| `OVERSEER_PUBLIC_IPV4_TCP`       | Public IPv4 address as HTTP services see it   |
+| `OVERSEER_PUBLIC_IPV4_DNS`       | Public IPv4 address as DNS resolvers see it   |
 | `OVERSEER_PUBLIC_IPV6`           | Public IPv6 /64 prefix                        |
 | `OVERSEER_LOCAL_IP`              | Local LAN IPv4 address                        |
 | `OVERSEER_LOCAL_IPV4`            | Local LAN IPv4 address                        |

@@ -281,6 +281,8 @@ func (m *StateManager) processReading(reading SensorReading) {
 		Online:              online,
 		OnlineSource:        onlineSource,
 		PublicIPv4:          m.getIP("public_ipv4"),
+		PublicIPv4TCP:       m.getIP("public_ipv4_tcp"),
+		PublicIPv4DNS:       m.getIP("public_ipv4_dns"),
 		PublicIPv6:          m.getIP("public_ipv6"),
 		LocalIPv4:           m.getIP("local_ipv4"),
 		Context:             ruleResult.Context,
@@ -404,6 +406,12 @@ func (m *StateManager) detectChanges(old, new StateSnapshot) []string {
 	}
 	if !ipEqual(old.LocalIPv4, new.LocalIPv4) {
 		changed = append(changed, "local_ipv4")
+	}
+	if !ipEqual(old.PublicIPv4TCP, new.PublicIPv4TCP) {
+		changed = append(changed, "ipv4_tcp")
+	}
+	if !ipEqual(old.PublicIPv4DNS, new.PublicIPv4DNS) {
+		changed = append(changed, "ipv4_dns")
 	}
 
 	return changed
@@ -541,6 +549,8 @@ func (m *StateManager) RestoreSensorCache(entries []SensorCacheEntry) {
 			Online:              online,
 			OnlineSource:        onlineSource,
 			PublicIPv4:          m.getIP("public_ipv4"),
+			PublicIPv4TCP:       m.getIP("public_ipv4_tcp"),
+			PublicIPv4DNS:       m.getIP("public_ipv4_dns"),
 			PublicIPv6:          m.getIP("public_ipv6"),
 			LocalIPv4:           m.getIP("local_ipv4"),
 			Context:             ruleResult.Context,

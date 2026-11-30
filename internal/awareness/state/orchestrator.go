@@ -28,6 +28,10 @@ type OrchestratorConfig struct {
 	// PreferredIP is "ipv4" or "ipv6"
 	PreferredIP string
 
+	// PublicIPSource is the detection source reported as the public address:
+	// SourceTCP (default) or SourceDNS
+	PublicIPSource string
+
 	// OnContextChange callback with rule info
 	OnContextChange func(from, to StateSnapshot, rule *Rule)
 
@@ -217,6 +221,8 @@ func NewOrchestrator(config OrchestratorConfig) *Orchestrator {
 	o.tcpProbe = NewTCPProbe(config.Logger, o.sleepMonitor)
 	o.ipv4Probe = NewIPv4Probe(config.Logger)
 	o.ipv6Probe = NewIPv6Probe(config.Logger)
+	o.ipv4Probe.SetPreferredSource(config.PublicIPSource)
+	o.ipv6Probe.SetPreferredSource(config.PublicIPSource)
 	o.localIPv4Probe = NewLocalIPv4Probe(config.Logger)
 	o.networkProbe = NewNetworkMonitorProbe(o.ipv4Probe, o.ipv6Probe, o.localIPv4Probe, o.sleepMonitor, config.Logger)
 
@@ -391,6 +397,12 @@ func (o *Orchestrator) BuildSSHEnv() map[string]string {
 	}
 	if snap.PublicIPv4 != nil {
 		env["OVERSEER_PUBLIC_IPV4"] = snap.PublicIPv4.String()
+	}
+	if snap.PublicIPv4TCP != nil {
+		env["OVERSEER_PUBLIC_IPV4_TCP"] = snap.PublicIPv4TCP.String()
+	}
+	if snap.PublicIPv4DNS != nil {
+		env["OVERSEER_PUBLIC_IPV4_DNS"] = snap.PublicIPv4DNS.String()
 	}
 	if snap.PublicIPv6 != nil {
 		env["OVERSEER_PUBLIC_IPV6"] = snap.PublicIPv6.String()
@@ -570,6 +582,30 @@ func (o *Orchestrator) Reload(rules []Rule, locations map[string]Location, globa
 
 	// Force a re-check with new rules
 	o.TriggerCheck("config_reload")
+}
+
+// HostCache is the remembered addresses of the public IP probes' HTTP
+// services, keyed by address family ("ip4", "ip6") and then by hostname.
+type HostCache map[string]map[string][]net.IP
+
+// GetHostCache returns both probes' remembered service addresses for
+// persistence. Families with nothing remembered are left out.
+func (o *Orchestrator) GetHostCache() HostCache {
+	cache := make(HostCache)
+	for _, probe := range []*IPProbe{o.ipv4Probe, o.ipv6Probe} {
+		if hosts := probe.HostCache(); len(hosts) > 0 {
+			cache[probe.family()] = hosts
+		}
+	}
+	return cache
+}
+
+// RestoreHostCache seeds both probes with remembered service addresses from
+// a previous run. Call before Start so the first check can use them.
+func (o *Orchestrator) RestoreHostCache(cache HostCache) {
+	for _, probe := range []*IPProbe{o.ipv4Probe, o.ipv6Probe} {
+		probe.RestoreHostCache(cache[probe.family()])
+	}
 }
 
 // GetSensorCache returns the current sensor cache for persistence

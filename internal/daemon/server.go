@@ -340,6 +340,7 @@ func (d *Daemon) Run() {
 		slog.Error("Failed to initialize state orchestrator", "error", err)
 	} else {
 		slog.Info("State orchestrator started")
+		d.startHostCachePersistence()
 	}
 
 	// Start periodic health check loop for SSH tunnels
@@ -2632,6 +2633,14 @@ func (d *Daemon) getContextStatus(eventLimit int) Response {
 	sensors["location"] = currentState.Location
 	if currentState.PublicIPv4 != nil {
 		sensors["public_ipv4"] = currentState.PublicIPv4.String()
+	}
+	// The per-source addresses only say something when they differ: the
+	// network routes TCP and UDP through different egress addresses, or one
+	// source is dark. When they agree they would just repeat public_ipv4.
+	if currentState.PublicIPv4TCP != nil && currentState.PublicIPv4DNS != nil &&
+		!currentState.PublicIPv4TCP.Equal(currentState.PublicIPv4DNS) {
+		sensors["public_ipv4_tcp"] = currentState.PublicIPv4TCP.String()
+		sensors["public_ipv4_dns"] = currentState.PublicIPv4DNS.String()
 	}
 	if currentState.PublicIPv6 != nil {
 		sensors["public_ipv6"] = currentState.PublicIPv6.String()

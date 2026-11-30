@@ -72,6 +72,8 @@ type EnvExportData struct {
 	LocationDisplayName string
 	PublicIP            string // Preferred IP (ipv4 or ipv6)
 	PublicIPv4          string
+	PublicIPv4TCP       string // IPv4 as the HTTP (TCP) source sees it
+	PublicIPv4DNS       string // IPv4 as the DNS (UDP) source sees it
 	PublicIPv6          string
 	LocalIPv4           string
 	CustomEnvironment   map[string]string
@@ -415,11 +417,19 @@ func (ep *EffectsProcessor) writeEnvFiles(t StateTransition) {
 	// Prepare export data
 	publicIP := ""
 	publicIPv4 := ""
+	publicIPv4TCP := ""
+	publicIPv4DNS := ""
 	publicIPv6 := ""
 	localIPv4 := ""
 
 	if t.To.PublicIPv4 != nil {
 		publicIPv4 = t.To.PublicIPv4.String()
+	}
+	if t.To.PublicIPv4TCP != nil {
+		publicIPv4TCP = t.To.PublicIPv4TCP.String()
+	}
+	if t.To.PublicIPv4DNS != nil {
+		publicIPv4DNS = t.To.PublicIPv4DNS.String()
 	}
 	if t.To.PublicIPv6 != nil {
 		publicIPv6 = t.To.PublicIPv6.String()
@@ -444,6 +454,8 @@ func (ep *EffectsProcessor) writeEnvFiles(t StateTransition) {
 		LocationDisplayName: t.To.LocationDisplayName,
 		PublicIP:            publicIP,
 		PublicIPv4:          publicIPv4,
+		PublicIPv4TCP:       publicIPv4TCP,
+		PublicIPv4DNS:       publicIPv4DNS,
 		PublicIPv6:          publicIPv6,
 		LocalIPv4:           localIPv4,
 		CustomEnvironment:   t.To.Environment,
@@ -622,6 +634,12 @@ func (ep *EffectsProcessor) buildHookEnv(state StateSnapshot) map[string]string 
 		env["OVERSEER_PUBLIC_IP"] = state.PublicIPv4.String()
 		env["OVERSEER_PUBLIC_IPV4"] = state.PublicIPv4.String()
 	}
+	if state.PublicIPv4TCP != nil {
+		env["OVERSEER_PUBLIC_IPV4_TCP"] = state.PublicIPv4TCP.String()
+	}
+	if state.PublicIPv4DNS != nil {
+		env["OVERSEER_PUBLIC_IPV4_DNS"] = state.PublicIPv4DNS.String()
+	}
 	if state.PublicIPv6 != nil {
 		env["OVERSEER_PUBLIC_IPV6"] = state.PublicIPv6.String()
 	}
@@ -721,6 +739,12 @@ func (w *DotenvWriter) Write(data EnvExportData, trackedVars []string) error {
 	}
 	if data.PublicIPv4 != "" {
 		envVars["OVERSEER_PUBLIC_IPV4"] = data.PublicIPv4
+	}
+	if data.PublicIPv4TCP != "" {
+		envVars["OVERSEER_PUBLIC_IPV4_TCP"] = data.PublicIPv4TCP
+	}
+	if data.PublicIPv4DNS != "" {
+		envVars["OVERSEER_PUBLIC_IPV4_DNS"] = data.PublicIPv4DNS
 	}
 	if data.PublicIPv6 != "" {
 		envVars["OVERSEER_PUBLIC_IPV6"] = data.PublicIPv6

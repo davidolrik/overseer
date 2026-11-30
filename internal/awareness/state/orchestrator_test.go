@@ -321,6 +321,8 @@ func TestOrchestrator_BuildSSHEnv(t *testing.T) {
 			Location:            "hq",
 			LocationDisplayName: "Headquarters",
 			PublicIPv4:          net.ParseIP("203.0.113.1"),
+			PublicIPv4TCP:       net.ParseIP("203.0.113.1"),
+			PublicIPv4DNS:       net.ParseIP("198.51.100.1"),
 			PublicIPv6:          net.ParseIP("2001:db8::1"),
 			LocalIPv4:           net.ParseIP("192.168.1.50"),
 			Environment: map[string]string{
@@ -337,6 +339,8 @@ func TestOrchestrator_BuildSSHEnv(t *testing.T) {
 			"OVERSEER_LOCATION_DISPLAY_NAME": "Headquarters",
 			"OVERSEER_PUBLIC_IP":            "203.0.113.1",
 			"OVERSEER_PUBLIC_IPV4":          "203.0.113.1",
+			"OVERSEER_PUBLIC_IPV4_TCP":      "203.0.113.1",
+			"OVERSEER_PUBLIC_IPV4_DNS":      "198.51.100.1",
 			"OVERSEER_PUBLIC_IPV6":          "2001:db8::1",
 			"OVERSEER_LOCAL_IP":             "192.168.1.50",
 			"OVERSEER_LOCAL_IPV4":           "192.168.1.50",
@@ -541,15 +545,15 @@ func TestOrchestrator_SleepResetsIPProbeHysteresis(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.Level(99)}))
 	o := NewOrchestrator(OrchestratorConfig{Logger: logger})
 
-	o.ipv4Probe.applyHysteresis("1.2.3.4")
-	o.ipv6Probe.applyHysteresis("2001:db8::")
+	o.ipv4Probe.tcp.apply("1.2.3.4")
+	o.ipv6Probe.tcp.apply("2001:db8::")
 
 	o.sleepMonitor.markSleep()
 
-	if got := o.ipv4Probe.applyHysteresis("5.6.7.8"); got != "5.6.7.8" {
+	if got := o.ipv4Probe.tcp.apply("5.6.7.8"); got != "5.6.7.8" {
 		t.Errorf("expected IPv4 probe to accept a new address right after sleep, got %q", got)
 	}
-	if got := o.ipv6Probe.applyHysteresis("2001:db8:1::"); got != "2001:db8:1::" {
+	if got := o.ipv6Probe.tcp.apply("2001:db8:1::"); got != "2001:db8:1::" {
 		t.Errorf("expected IPv6 probe to accept a new address right after sleep, got %q", got)
 	}
 }
@@ -599,5 +603,55 @@ func TestOrchestrator_PublicIPv4LastSwitch(t *testing.T) {
 
 	if o.PublicIPv4LastSwitch().IsZero() {
 		t.Error("expected the orchestrator to report the manager's last switch")
+	}
+}
+
+// The public_ip_source setting decides which detection source's address the
+// probes report as the public address. TCP is the default because that is the
+// address an SSH server sees.
+func TestOrchestrator_PublicIPSource(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.Level(99)}))
+
+	t.Run("defaults to tcp", func(t *testing.T) {
+		o := NewOrchestrator(OrchestratorConfig{Logger: logger})
+		if o.ipv4Probe.preferredSource != SourceTCP || o.ipv6Probe.preferredSource != SourceTCP {
+			t.Errorf("expected both probes to prefer tcp, got %q and %q",
+				o.ipv4Probe.preferredSource, o.ipv6Probe.preferredSource)
+		}
+	})
+
+	t.Run("dns when configured", func(t *testing.T) {
+		o := NewOrchestrator(OrchestratorConfig{Logger: logger, PublicIPSource: SourceDNS})
+		if o.ipv4Probe.preferredSource != SourceDNS || o.ipv6Probe.preferredSource != SourceDNS {
+			t.Errorf("expected both probes to prefer dns, got %q and %q",
+				o.ipv4Probe.preferredSource, o.ipv6Probe.preferredSource)
+		}
+	})
+}
+
+// The orchestrator gathers both probes' remembered service addresses by
+// address family and hands them back, for persistence across restarts.
+func TestOrchestrator_HostCacheRoundTrip(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.Level(99)}))
+	o := NewOrchestrator(OrchestratorConfig{Logger: logger})
+
+	if got := o.GetHostCache(); len(got) != 0 {
+		t.Errorf("expected an empty cache on a fresh orchestrator, got %v", got)
+	}
+
+	o.RestoreHostCache(HostCache{
+		"ip4": {"ipservice.test": {net.ParseIP("203.0.113.1")}},
+		"ip6": {"ipservice.test": {net.ParseIP("2001:db8::1")}},
+	})
+
+	got := o.GetHostCache()
+	if got["ip4"]["ipservice.test"][0].String() != "203.0.113.1" {
+		t.Errorf("expected the IPv4 probe to hold the ip4 entry, got %v", got)
+	}
+	if got["ip6"]["ipservice.test"][0].String() != "2001:db8::1" {
+		t.Errorf("expected the IPv6 probe to hold the ip6 entry, got %v", got)
+	}
+	if o.ipv4Probe.HostCache()["ipservice.test"][0].String() != "203.0.113.1" {
+		t.Error("expected the ip4 entry to land in the IPv4 probe")
 	}
 }

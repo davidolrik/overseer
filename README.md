@@ -161,6 +161,7 @@ Overseer uses [HCL](https://github.com/hashicorp/hcl) format for configuration. 
 
 ```hcl
 verbose = 0
+public_ip_source = "tcp"        # Public IP as seen over TCP (default) or DNS
 
 ssh {
   server_alive_interval = 15    # Keepalive interval in seconds
@@ -803,14 +804,16 @@ This ensures global setup runs before specific setup, and specific cleanup runs 
 
 Overseer uses sensors to detect your current environment:
 
-| Sensor        | Type    | Description                                              |
-| ------------- | ------- | -------------------------------------------------------- |
-| `public_ipv4` | string  | Your public IPv4 address                                 |
-| `public_ipv6` | string  | Your public IPv6 /64 prefix (privacy extensions ignored) |
-| `local_ipv4`  | string  | Your local LAN IPv4 address                              |
-| `online`      | boolean | Network connectivity status                              |
-| `context`     | string  | Current security context                                 |
-| `location`    | string  | Current location                                         |
+| Sensor            | Type    | Description                                              |
+| ----------------- | ------- | -------------------------------------------------------- |
+| `public_ipv4`     | string  | Your public IPv4 address (from the preferred source)     |
+| `public_ipv4_tcp` | string  | Your public IPv4 address as HTTP services see it         |
+| `public_ipv4_dns` | string  | Your public IPv4 address as DNS resolvers see it         |
+| `public_ipv6`     | string  | Your public IPv6 /64 prefix (privacy extensions ignored) |
+| `local_ipv4`      | string  | Your local LAN IPv4 address                              |
+| `online`          | boolean | Network connectivity status                              |
+| `context`         | string  | Current security context                                 |
+| `location`        | string  | Current location                                         |
 
 ### Condition Types
 
@@ -888,7 +891,9 @@ The `dotenv` export includes these variables:
 | `OVERSEER_LOCATION`              | Current location name                                          |
 | `OVERSEER_LOCATION_DISPLAY_NAME` | Location display name                                          |
 | `OVERSEER_PUBLIC_IP`             | Preferred public IP (based on `preferred_ip`)                  |
-| `OVERSEER_PUBLIC_IPV4`           | Public IPv4 address                                            |
+| `OVERSEER_PUBLIC_IPV4`           | Public IPv4 address (preferred source, see `public_ip_source`) |
+| `OVERSEER_PUBLIC_IPV4_TCP`       | Public IPv4 address as HTTP services see it                    |
+| `OVERSEER_PUBLIC_IPV4_DNS`       | Public IPv4 address as DNS resolvers see it                    |
 | `OVERSEER_PUBLIC_IPV6`           | Public IPv6 /64 prefix                                         |
 | `OVERSEER_LOCAL_IPV4`            | Local LAN IPv4 address                                         |
 | Custom variables                 | Any variables defined in context/location `environment` blocks |

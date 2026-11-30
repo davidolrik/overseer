@@ -28,6 +28,10 @@ type Configuration struct {
 	Environment map[string]string        // Global default environment variables
 	Exports     []ExportConfig           // Export configurations
 	PreferredIP string                   // Preferred IP version for OVERSEER_PUBLIC_IP: "ipv4" (default) or "ipv6"
+	// PublicIPSource picks which detection source is reported as the public IP
+	// when the HTTP services (TCP) and the DNS resolvers (UDP) see different
+	// egress addresses: "tcp" (default) or "dns"
+	PublicIPSource string
 	SSH         SSHConfig                // SSH connection settings (including reconnect)
 	Companion   CompanionSettings        // Global companion script settings
 	Locations   map[string]*Location     // Location definitions keyed by location name
@@ -132,7 +136,8 @@ type HooksConfig struct {
 // HCL parsing structs
 
 type hclConfig struct {
-	Verbose       int                   `hcl:"verbose,optional"`
+	Verbose        int                   `hcl:"verbose,optional"`
+	PublicIPSource string                `hcl:"public_ip_source,optional"`
 	Environment   map[string]string     `hcl:"environment,optional"`
 	Exports       *hclExports           `hcl:"exports,block"`
 	SSH           *hclSSH               `hcl:"ssh,block"`
@@ -259,12 +264,21 @@ func convertHCLConfig(hclCfg *hclConfig) (*Configuration, error) {
 		Verbose:              hclCfg.Verbose,
 		Environment:          env,
 		PreferredIP:          "ipv4", // Default to IPv4
+		PublicIPSource:       "tcp",  // Default to the address TCP flows leave through
 		CheckOnStartup:       true,   // Default
 		CheckOnNetworkChange: true,   // Default
 		Locations:            make(map[string]*Location),
 		Contexts:             make([]*ContextRule, 0),
 		Tunnels:              make(map[string]*TunnelConfig),
 		Exports:              make([]ExportConfig, 0),
+	}
+
+	switch hclCfg.PublicIPSource {
+	case "", "tcp":
+	case "dns":
+		cfg.PublicIPSource = "dns"
+	default:
+		return nil, fmt.Errorf("public_ip_source must be 'tcp' or 'dns', got %q", hclCfg.PublicIPSource)
 	}
 
 	// Convert exports
@@ -637,6 +651,11 @@ func mergeHCLConfig(dst, src *hclConfig) error {
 	// Verbose: last non-zero wins
 	if src.Verbose != 0 {
 		dst.Verbose = src.Verbose
+	}
+
+	// PublicIPSource: last non-empty wins
+	if src.PublicIPSource != "" {
+		dst.PublicIPSource = src.PublicIPSource
 	}
 
 	// Environment: singleton — error if defined in both

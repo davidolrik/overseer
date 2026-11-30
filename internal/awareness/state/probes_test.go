@@ -2,11 +2,14 @@ package state
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -334,10 +337,10 @@ func TestIPProbe_normalizeToPrefix(t *testing.T) {
 	})
 }
 
-func TestIPProbe_applyHysteresis(t *testing.T) {
+func TestAddressTracker_apply(t *testing.T) {
 	t.Run("first IP accepted immediately", func(t *testing.T) {
 		probe := NewIPv4Probe(nil)
-		result := probe.applyHysteresis("1.2.3.4")
+		result := probe.tcp.apply("1.2.3.4")
 		if result != "1.2.3.4" {
 			t.Errorf("expected '1.2.3.4', got %q", result)
 		}
@@ -345,8 +348,8 @@ func TestIPProbe_applyHysteresis(t *testing.T) {
 
 	t.Run("same IP returns stable", func(t *testing.T) {
 		probe := NewIPv4Probe(nil)
-		probe.applyHysteresis("1.2.3.4") // Set stable
-		result := probe.applyHysteresis("1.2.3.4")
+		probe.tcp.apply("1.2.3.4") // Set stable
+		result := probe.tcp.apply("1.2.3.4")
 		if result != "1.2.3.4" {
 			t.Errorf("expected '1.2.3.4', got %q", result)
 		}
@@ -354,8 +357,8 @@ func TestIPProbe_applyHysteresis(t *testing.T) {
 
 	t.Run("single different reading returns old stable", func(t *testing.T) {
 		probe := NewIPv4Probe(nil)
-		probe.applyHysteresis("1.2.3.4") // Set stable
-		result := probe.applyHysteresis("5.6.7.8")
+		probe.tcp.apply("1.2.3.4") // Set stable
+		result := probe.tcp.apply("5.6.7.8")
 		if result != "1.2.3.4" {
 			t.Errorf("expected '1.2.3.4' (old stable), got %q", result)
 		}
@@ -363,11 +366,11 @@ func TestIPProbe_applyHysteresis(t *testing.T) {
 
 	t.Run("consecutive identical readings trigger change", func(t *testing.T) {
 		probe := NewIPv4Probe(nil)
-		probe.applyHysteresis("1.2.3.4") // Set stable
+		probe.tcp.apply("1.2.3.4") // Set stable
 
 		// stabilityCount for IPv4 is 2, so we need 2 consecutive readings
-		probe.applyHysteresis("5.6.7.8") // pending count = 1
-		result := probe.applyHysteresis("5.6.7.8") // pending count = 2 -> accept
+		probe.tcp.apply("5.6.7.8") // pending count = 1
+		result := probe.tcp.apply("5.6.7.8") // pending count = 2 -> accept
 		if result != "5.6.7.8" {
 			t.Errorf("expected '5.6.7.8' after hysteresis threshold, got %q", result)
 		}
@@ -375,12 +378,12 @@ func TestIPProbe_applyHysteresis(t *testing.T) {
 
 	t.Run("alternating IPs never reach threshold", func(t *testing.T) {
 		probe := NewIPv4Probe(nil)
-		probe.applyHysteresis("1.2.3.4") // Set stable
+		probe.tcp.apply("1.2.3.4") // Set stable
 
 		// Alternate between two IPs - neither should reach threshold
 		for i := 0; i < 10; i++ {
-			probe.applyHysteresis("5.6.7.8")
-			result := probe.applyHysteresis("9.0.0.1")
+			probe.tcp.apply("5.6.7.8")
+			result := probe.tcp.apply("9.0.0.1")
 			if result != "1.2.3.4" {
 				t.Errorf("iteration %d: expected '1.2.3.4' (stable), got %q", i, result)
 			}
@@ -389,38 +392,38 @@ func TestIPProbe_applyHysteresis(t *testing.T) {
 
 	t.Run("lost detection is held once, then accepted", func(t *testing.T) {
 		probe := NewIPv4Probe(nil)
-		probe.applyHysteresis("1.2.3.4") // Set stable
+		probe.tcp.apply("1.2.3.4") // Set stable
 
-		if result := probe.applyHysteresis(""); result != "1.2.3.4" {
+		if result := probe.tcp.apply(""); result != "1.2.3.4" {
 			t.Errorf("expected '1.2.3.4' held through one failed check, got %q", result)
 		}
-		if result := probe.applyHysteresis(""); result != "" {
+		if result := probe.tcp.apply(""); result != "" {
 			t.Errorf("expected '' after two failed checks, got %q", result)
 		}
 	})
 
 	t.Run("Reset accepts the next address immediately", func(t *testing.T) {
 		probe := NewIPv4Probe(nil)
-		probe.applyHysteresis("1.2.3.4") // Set stable
+		probe.tcp.apply("1.2.3.4") // Set stable
 		probe.Reset()
-		if result := probe.applyHysteresis("5.6.7.8"); result != "5.6.7.8" {
+		if result := probe.tcp.apply("5.6.7.8"); result != "5.6.7.8" {
 			t.Errorf("expected '5.6.7.8' right after Reset, got %q", result)
 		}
 	})
 
 	t.Run("IPv6 requires higher stability count", func(t *testing.T) {
 		probe := NewIPv6Probe(nil)
-		probe.applyHysteresis("2001:db8::1") // Set stable
+		probe.tcp.apply("2001:db8::1") // Set stable
 
 		// stabilityCount for IPv6 is 4
-		probe.applyHysteresis("2001:db8::2") // count 1
-		probe.applyHysteresis("2001:db8::2") // count 2
-		result := probe.applyHysteresis("2001:db8::2") // count 3
+		probe.tcp.apply("2001:db8::2") // count 1
+		probe.tcp.apply("2001:db8::2") // count 2
+		result := probe.tcp.apply("2001:db8::2") // count 3
 		if result != "2001:db8::1" {
 			t.Errorf("expected '2001:db8::1' (not enough readings), got %q", result)
 		}
 
-		result = probe.applyHysteresis("2001:db8::2") // count 4 -> accept
+		result = probe.tcp.apply("2001:db8::2") // count 4 -> accept
 		if result != "2001:db8::2" {
 			t.Errorf("expected '2001:db8::2' after threshold, got %q", result)
 		}
@@ -686,7 +689,7 @@ func TestIPProbe_Check_Hysteresis(t *testing.T) {
 
 	t.Run("HTTP results refresh the stable address so a fallback cannot resurrect an old one", func(t *testing.T) {
 		probe := httpOnlyIPv4Probe(services(t, "5.6.7.8")...)
-		probe.applyHysteresis("9.9.9.9") // ancient address learned long ago
+		probe.tcp.apply("9.9.9.9") // ancient address learned long ago
 		check(probe)
 		if got := check(probe); got != "5.6.7.8" {
 			t.Fatalf("expected '5.6.7.8' as the stable address, got %q", got)
@@ -699,6 +702,409 @@ func TestIPProbe_Check_Hysteresis(t *testing.T) {
 		}
 		if got := check(probe); got != "169.254.0.0" {
 			t.Errorf("expected offline address after two failed checks, got %q", got)
+		}
+	})
+}
+
+// sourceProbe returns an IPv4 probe whose two detection sources are stubs
+// under the test's control, and whose clock is a controllable instant.
+func sourceProbe(tcp, dns func() string) (*IPProbe, *time.Time) {
+	probe := NewIPv4Probe(nil)
+	probe.tcpSource = func(context.Context) string { return tcp() }
+	probe.dnsSource = func(context.Context) string { return dns() }
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	probe.now = func() time.Time { return now }
+	return probe, &now
+}
+
+func constant(ip string) func() string { return func() string { return ip } }
+
+func TestAddressTracker_switchedWithin(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	tracker := addressTracker{stabilityCount: 2, now: func() time.Time { return now }}
+	twice := func(ip string) {
+		tracker.apply(ip)
+		tracker.apply(ip)
+	}
+
+	twice("1.2.3.4")
+	if tracker.switchedWithin(time.Minute) {
+		t.Error("the first address is not a switch")
+	}
+
+	twice("")
+	twice("5.6.7.8")
+	if tracker.switchedWithin(time.Minute) {
+		t.Error("an address learned after a loss is not a switch")
+	}
+
+	twice("9.9.9.9")
+	if !tracker.switchedWithin(time.Minute) {
+		t.Error("a change straight from one address to another is a switch")
+	}
+
+	now = now.Add(2 * time.Minute)
+	if tracker.switchedWithin(time.Minute) {
+		t.Error("a switch two minutes ago is outside a one minute window")
+	}
+}
+
+func TestIPProbe_Check_ProbesSourcesInParallel(t *testing.T) {
+	slow := func(ip string) func() string {
+		return func() string {
+			time.Sleep(1500 * time.Millisecond)
+			return ip
+		}
+	}
+	probe, _ := sourceProbe(slow("1.2.3.4"), slow("1.2.3.4"))
+
+	start := time.Now()
+	if got := probe.Check(context.Background()).Value; got != "1.2.3.4" {
+		t.Errorf("expected '1.2.3.4', got %q", got)
+	}
+	if elapsed := time.Since(start); elapsed > 2500*time.Millisecond {
+		t.Errorf("expected both sources to run concurrently, took %v", elapsed)
+	}
+}
+
+func TestIPProbe_CheckAll_ReportsEverySource(t *testing.T) {
+	probe, _ := sourceProbe(constant("1.2.3.4"), constant("5.6.7.8"))
+
+	readings := probe.CheckAll(context.Background())
+	got := map[string]string{}
+	for _, r := range readings {
+		got[r.Sensor] = r.Value
+	}
+
+	want := map[string]string{
+		"public_ipv4":     "1.2.3.4",
+		"public_ipv4_tcp": "1.2.3.4",
+		"public_ipv4_dns": "5.6.7.8",
+	}
+	for sensor, ip := range want {
+		if got[sensor] != ip {
+			t.Errorf("sensor %s: expected %q, got %q", sensor, ip, got[sensor])
+		}
+	}
+	if len(readings) != len(want) {
+		t.Errorf("expected %d readings, got %d", len(want), len(readings))
+	}
+
+	t.Run("a dark source reports the offline address", func(t *testing.T) {
+		probe, _ := sourceProbe(constant("1.2.3.4"), constant(""))
+		for _, r := range probe.CheckAll(context.Background()) {
+			if r.Sensor == "public_ipv4_dns" && r.Value != "169.254.0.0" {
+				t.Errorf("expected offline address for the dark DNS source, got %q", r.Value)
+			}
+		}
+	})
+
+	t.Run("IPv6 sources are named after the IPv6 sensor", func(t *testing.T) {
+		probe := NewIPv6Probe(nil)
+		probe.tcpSource = func(context.Context) string { return "2001:db8::1" }
+		probe.dnsSource = func(context.Context) string { return "2001:db8:1::1" }
+		got := map[string]string{}
+		for _, r := range probe.CheckAll(context.Background()) {
+			got[r.Sensor] = r.Value
+		}
+		if got["public_ipv6_tcp"] != "2001:db8::" || got["public_ipv6_dns"] != "2001:db8:1::" {
+			t.Errorf("expected prefix-normalized per-source IPv6 readings, got %v", got)
+		}
+	})
+}
+
+func TestIPProbe_Check_SourcePreference(t *testing.T) {
+	check := func(probe *IPProbe) string {
+		return probe.Check(context.Background()).Value
+	}
+
+	t.Run("TCP wins by default when the sources disagree", func(t *testing.T) {
+		probe, _ := sourceProbe(constant("1.2.3.4"), constant("5.6.7.8"))
+		if got := check(probe); got != "1.2.3.4" {
+			t.Errorf("expected the TCP address '1.2.3.4', got %q", got)
+		}
+	})
+
+	t.Run("DNS wins when configured as the preferred source", func(t *testing.T) {
+		probe, _ := sourceProbe(constant("1.2.3.4"), constant("5.6.7.8"))
+		probe.SetPreferredSource(SourceDNS)
+		if got := check(probe); got != "5.6.7.8" {
+			t.Errorf("expected the DNS address '5.6.7.8', got %q", got)
+		}
+	})
+
+	t.Run("the other source fills in while the preferred one is dark", func(t *testing.T) {
+		probe, _ := sourceProbe(constant(""), constant("5.6.7.8"))
+		if got := check(probe); got != "5.6.7.8" {
+			t.Errorf("expected the DNS address to fill in, got %q", got)
+		}
+	})
+
+	t.Run("no fill-in once the sources have been seen disagreeing", func(t *testing.T) {
+		tcp := "1.2.3.4"
+		probe, _ := sourceProbe(func() string { return tcp }, constant("5.6.7.8"))
+		check(probe)
+
+		tcp = ""
+		if got := check(probe); got != "1.2.3.4" {
+			t.Errorf("expected the TCP address held through one dark check, got %q", got)
+		}
+		if got := check(probe); got != "169.254.0.0" {
+			t.Errorf("expected unknown rather than the disagreeing DNS address, got %q", got)
+		}
+	})
+
+	t.Run("fill-in returns once the sources agree again", func(t *testing.T) {
+		tcp := "1.2.3.4"
+		probe, _ := sourceProbe(func() string { return tcp }, constant("5.6.7.8"))
+		check(probe) // disagreement recorded
+
+		tcp = "5.6.7.8"
+		check(probe)
+		check(probe) // hysteresis accepts the change; sources now agree
+
+		tcp = ""
+		check(probe) // held
+		if got := check(probe); got != "5.6.7.8" {
+			t.Errorf("expected the agreeing DNS address to fill in, got %q", got)
+		}
+	})
+
+	t.Run("Reset forgets a recorded disagreement", func(t *testing.T) {
+		tcp := "1.2.3.4"
+		probe, _ := sourceProbe(func() string { return tcp }, constant("5.6.7.8"))
+		check(probe)
+		probe.Reset()
+
+		tcp = ""
+		if got := check(probe); got != "5.6.7.8" {
+			t.Errorf("expected fill-in after Reset, got %q", got)
+		}
+	})
+
+	t.Run("a source that just switched addresses does not fill in", func(t *testing.T) {
+		dns := "5.6.7.8"
+		probe, now := sourceProbe(constant(""), func() string { return dns })
+		check(probe)
+		check(probe)
+
+		dns = "9.9.9.9"
+		check(probe) // pending
+		if got := check(probe); got != "169.254.0.0" {
+			t.Errorf("expected unknown right after the DNS pool switched, got %q", got)
+		}
+
+		*now = now.Add(fillInQuietPeriod + time.Second)
+		if got := check(probe); got != "9.9.9.9" {
+			t.Errorf("expected fill-in once the switch is old news, got %q", got)
+		}
+	})
+}
+
+// Both detection sources use the same vote: an address must be backed by an
+// absolute majority of all voters, not merely of the replies that arrived.
+func TestIPProbe_collectMajority(t *testing.T) {
+	probe := NewIPv4Probe(nil)
+	collect := func(total int, replies ...string) string {
+		results := make(chan string, len(replies))
+		for _, r := range replies {
+			results <- r
+		}
+		return probe.collectMajority(context.Background(), "test", results, total)
+	}
+
+	if got := collect(4, "1.2.3.4", "1.2.3.4", "1.2.3.4", "5.6.7.8"); got != "1.2.3.4" {
+		t.Errorf("three of four is a majority, got %q", got)
+	}
+	if got := collect(4, "1.2.3.4", "1.2.3.4", "5.6.7.8", "5.6.7.8"); got != "" {
+		t.Errorf("two of four is a split vote, got %q", got)
+	}
+	if got := collect(4, "1.2.3.4", "1.2.3.4", "", ""); got != "" {
+		t.Errorf("two of four with the rest failed is not a majority, got %q", got)
+	}
+	if got := collect(4, "1.2.3.4", "", "", ""); got != "" {
+		t.Errorf("a lone answer is not a majority, got %q", got)
+	}
+
+	t.Run("returns as soon as the majority is in", func(t *testing.T) {
+		results := make(chan string, 4)
+		results <- "1.2.3.4"
+		results <- "1.2.3.4"
+		results <- "1.2.3.4"
+		start := time.Now()
+		if got := probe.collectMajority(context.Background(), "test", results, 4); got != "1.2.3.4" {
+			t.Errorf("expected '1.2.3.4', got %q", got)
+		}
+		if time.Since(start) > time.Second {
+			t.Error("expected an early return without waiting for the fourth voter")
+		}
+	})
+
+	t.Run("gives up when the context ends", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if got := probe.collectMajority(ctx, "test", make(chan string), 4); got != "" {
+			t.Errorf("expected no answer from a cancelled collection, got %q", got)
+		}
+	})
+}
+
+// The HTTP services are reached by hostname, which needs the system resolver.
+// On a network that is still coming up the resolver is often the last thing
+// to work, so the probe remembers each hostname's addresses and falls back to
+// them when a lookup fails or stalls.
+func TestIPProbe_resolveHost(t *testing.T) {
+	addr := func(ip string) []net.IP { return []net.IP{net.ParseIP(ip)} }
+
+	t.Run("a literal address needs no lookup", func(t *testing.T) {
+		probe := NewIPv4Probe(nil)
+		probe.lookupHost = func(context.Context, string, string) ([]net.IP, error) {
+			t.Fatal("lookup must not be called for a literal address")
+			return nil, nil
+		}
+		ips, err := probe.resolveHost(context.Background(), "203.0.113.1")
+		if err != nil || len(ips) != 1 || ips[0].String() != "203.0.113.1" {
+			t.Errorf("expected the literal address back, got %v, %v", ips, err)
+		}
+	})
+
+	t.Run("a successful lookup is remembered", func(t *testing.T) {
+		probe := NewIPv4Probe(nil)
+		probe.lookupHost = func(context.Context, string, string) ([]net.IP, error) { return addr("203.0.113.1"), nil }
+		if _, err := probe.resolveHost(context.Background(), "ipservice.test"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		probe.lookupHost = func(context.Context, string, string) ([]net.IP, error) { return nil, errors.New("no resolver") }
+		ips, err := probe.resolveHost(context.Background(), "ipservice.test")
+		if err != nil || len(ips) != 1 || ips[0].String() != "203.0.113.1" {
+			t.Errorf("expected the remembered address, got %v, %v", ips, err)
+		}
+	})
+
+	t.Run("a failed lookup with nothing remembered is an error", func(t *testing.T) {
+		probe := NewIPv4Probe(nil)
+		probe.lookupHost = func(context.Context, string, string) ([]net.IP, error) { return nil, errors.New("no resolver") }
+		if _, err := probe.resolveHost(context.Background(), "ipservice.test"); err == nil {
+			t.Error("expected an error")
+		}
+	})
+
+	t.Run("a stalled lookup gives way to the remembered address", func(t *testing.T) {
+		probe := NewIPv4Probe(nil)
+		probe.lookupHost = func(context.Context, string, string) ([]net.IP, error) { return addr("203.0.113.1"), nil }
+		probe.resolveHost(context.Background(), "ipservice.test")
+
+		probe.lookupHost = func(ctx context.Context, _, _ string) ([]net.IP, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		start := time.Now()
+		ips, err := probe.resolveHost(context.Background(), "ipservice.test")
+		if err != nil || len(ips) != 1 || ips[0].String() != "203.0.113.1" {
+			t.Errorf("expected the remembered address, got %v, %v", ips, err)
+		}
+		if elapsed := time.Since(start); elapsed > hostResolveTimeout+time.Second {
+			t.Errorf("expected the lookup to be cut off after %v, took %v", hostResolveTimeout, elapsed)
+		}
+	})
+
+	t.Run("a fresh answer replaces the remembered one", func(t *testing.T) {
+		probe := NewIPv4Probe(nil)
+		probe.lookupHost = func(context.Context, string, string) ([]net.IP, error) { return addr("203.0.113.1"), nil }
+		probe.resolveHost(context.Background(), "ipservice.test")
+		probe.lookupHost = func(context.Context, string, string) ([]net.IP, error) { return addr("203.0.113.2"), nil }
+		probe.resolveHost(context.Background(), "ipservice.test")
+
+		probe.lookupHost = func(context.Context, string, string) ([]net.IP, error) { return nil, errors.New("no resolver") }
+		ips, _ := probe.resolveHost(context.Background(), "ipservice.test")
+		if len(ips) != 1 || ips[0].String() != "203.0.113.2" {
+			t.Errorf("expected the newer address, got %v", ips)
+		}
+	})
+
+	t.Run("lookups ask for the probe's address family", func(t *testing.T) {
+		probe := NewIPv6Probe(nil)
+		var asked string
+		probe.lookupHost = func(_ context.Context, network, _ string) ([]net.IP, error) {
+			asked = network
+			return addr("2001:db8::1"), nil
+		}
+		probe.resolveHost(context.Background(), "ipservice.test")
+		if asked != "ip6" {
+			t.Errorf("expected an ip6 lookup for the IPv6 probe, got %q", asked)
+		}
+	})
+}
+
+// End to end: with the system resolver dead, checkHTTP still reaches services
+// whose addresses it remembers.
+func TestIPProbe_checkHTTP_UsesRememberedAddresses(t *testing.T) {
+	// Services on 127.0.0.1, addressed by a hostname only our lookup knows.
+	byHostname := func(url string) string {
+		return strings.Replace(url, "127.0.0.1", "ipservice.test", 1)
+	}
+	probe := httpOnlyIPv4Probe(
+		byHostname(ipService(t, "1.2.3.4", http.StatusOK, 0)),
+		byHostname(ipService(t, "1.2.3.4", http.StatusOK, 0)),
+		byHostname(ipService(t, "1.2.3.4", http.StatusOK, 0)),
+	)
+	probe.lookupHost = func(context.Context, string, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("127.0.0.1")}, nil
+	}
+	if got := probe.checkHTTP(context.Background()); got != "1.2.3.4" {
+		t.Fatalf("expected '1.2.3.4' with a working resolver, got %q", got)
+	}
+
+	probe.lookupHost = func(context.Context, string, string) ([]net.IP, error) { return nil, errors.New("no resolver") }
+	if got := probe.checkHTTP(context.Background()); got != "1.2.3.4" {
+		t.Errorf("expected '1.2.3.4' from remembered addresses with the resolver dead, got %q", got)
+	}
+}
+
+// Remembered service addresses are handed out and taken back as plain data,
+// so the daemon can keep them across restarts and reboots: a cold start on a
+// network whose resolver is slow to come up must not wait on it either.
+func TestIPProbe_HostCacheRoundTrip(t *testing.T) {
+	addrs := func(ips ...string) []net.IP {
+		out := make([]net.IP, 0, len(ips))
+		for _, ip := range ips {
+			out = append(out, net.ParseIP(ip))
+		}
+		return out
+	}
+
+	probe := NewIPv4Probe(nil)
+	probe.lookupHost = func(context.Context, string, string) ([]net.IP, error) {
+		return addrs("203.0.113.9", "203.0.113.1"), nil
+	}
+	probe.resolveHost(context.Background(), "ipservice.test")
+
+	cache := probe.HostCache()
+	if got := fmt.Sprint(cache["ipservice.test"]); got != "[203.0.113.1 203.0.113.9]" {
+		t.Errorf("expected the addresses sorted so unchanged sets compare equal, got %s", got)
+	}
+
+	// The copy is independent of the probe
+	cache["ipservice.test"][0] = net.ParseIP("192.0.2.1")
+	if probe.HostCache()["ipservice.test"][0].String() != "203.0.113.1" {
+		t.Error("expected HostCache to return a copy")
+	}
+
+	restored := NewIPv4Probe(nil)
+	restored.RestoreHostCache(map[string][]net.IP{"ipservice.test": addrs("203.0.113.1")})
+	restored.lookupHost = func(context.Context, string, string) ([]net.IP, error) { return nil, errors.New("no resolver") }
+	ips, err := restored.resolveHost(context.Background(), "ipservice.test")
+	if err != nil || len(ips) != 1 || ips[0].String() != "203.0.113.1" {
+		t.Errorf("expected the restored address with the resolver dead, got %v, %v", ips, err)
+	}
+
+	t.Run("restoring nothing leaves the cache usable", func(t *testing.T) {
+		probe := NewIPv4Probe(nil)
+		probe.RestoreHostCache(nil)
+		probe.lookupHost = func(context.Context, string, string) ([]net.IP, error) { return addrs("203.0.113.1"), nil }
+		if _, err := probe.resolveHost(context.Background(), "ipservice.test"); err != nil {
+			t.Errorf("unexpected error: %v", err)
 		}
 	})
 }

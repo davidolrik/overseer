@@ -35,12 +35,12 @@ Sensors are the inputs to overseer's decision engine. They detect:
 
 | Sensor | Description |
 |--------|-------------|
-| `public_ipv4` | Your public IPv4 address (detected via DNS) |
+| `public_ipv4` | Your public IPv4 address (as seen over TCP by default) |
 | `public_ipv6` | Your public IPv6 /64 prefix (privacy extensions ignored) |
 | `local_ipv4` | Your local LAN IPv4 address |
 | `online` | Network connectivity status (TCP probe to well-known hosts) |
 
-Sensors use consensus-based detection and hysteresis to avoid flapping on transient network changes. The public IP is asked of several "what's my IP" services at once (DNS resolvers as fallback) and only accepted when a majority agree, and a changed address must be seen in consecutive checks before it replaces the current one.
+Sensors use consensus-based detection and hysteresis to avoid flapping on transient network changes. The public IP is asked of several HTTP "what's my IP" services and several DNS resolvers at once, each group only accepted when a majority agree, and a changed address must be seen in consecutive checks before it replaces the current one. Networks that send TCP and UDP out through different addresses get both reported, with the TCP one preferred by default (see `public_ip_source` in the [configuration guide](configuration.md#global-settings)).
 
 ### Locations
 

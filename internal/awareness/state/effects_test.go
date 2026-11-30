@@ -468,9 +468,11 @@ func TestEffectsProcessorBuildHookEnv(t *testing.T) {
 	state := StateSnapshot{
 		Context:    "office",
 		Location:   "hq",
-		PublicIPv4: net.ParseIP("1.2.3.4"),
-		PublicIPv6: net.ParseIP("2001:db8::1"),
-		LocalIPv4:  net.ParseIP("192.168.1.10"),
+		PublicIPv4:    net.ParseIP("1.2.3.4"),
+		PublicIPv4TCP: net.ParseIP("1.2.3.4"),
+		PublicIPv4DNS: net.ParseIP("5.6.7.8"),
+		PublicIPv6:    net.ParseIP("2001:db8::1"),
+		LocalIPv4:     net.ParseIP("192.168.1.10"),
 		Environment: map[string]string{
 			"CUSTOM": "value",
 		},
@@ -492,6 +494,12 @@ func TestEffectsProcessorBuildHookEnv(t *testing.T) {
 	}
 	if env["OVERSEER_PUBLIC_IPV6"] != "2001:db8::1" {
 		t.Errorf("Expected OVERSEER_PUBLIC_IPV6=%q, got %q", "2001:db8::1", env["OVERSEER_PUBLIC_IPV6"])
+	}
+	if env["OVERSEER_PUBLIC_IPV4_TCP"] != "1.2.3.4" {
+		t.Errorf("Expected OVERSEER_PUBLIC_IPV4_TCP=%q, got %q", "1.2.3.4", env["OVERSEER_PUBLIC_IPV4_TCP"])
+	}
+	if env["OVERSEER_PUBLIC_IPV4_DNS"] != "5.6.7.8" {
+		t.Errorf("Expected OVERSEER_PUBLIC_IPV4_DNS=%q, got %q", "5.6.7.8", env["OVERSEER_PUBLIC_IPV4_DNS"])
 	}
 	if env["OVERSEER_LOCAL_IP"] != "192.168.1.10" {
 		t.Errorf("Expected OVERSEER_LOCAL_IP=%q, got %q", "192.168.1.10", env["OVERSEER_LOCAL_IP"])
@@ -659,6 +667,43 @@ func TestEffectsProcessorWriteEnvFiles(t *testing.T) {
 	}
 	if string(content) != "hq\n" {
 		t.Errorf("Expected location file %q, got %q", "hq\n", string(content))
+	}
+}
+
+// On a network whose TCP and UDP flows leave through different addresses, the
+// dotenv file carries both so SSH Match rules can pick the one they need.
+func TestEffectsProcessorWriteEnvFiles_PerSourcePublicIPv4(t *testing.T) {
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, "overseer.env")
+	envWriter, _ := NewDotenvWriter(envPath)
+
+	ch := make(chan StateTransition, 10)
+	ep := NewEffectsProcessor(ch, EffectsProcessorConfig{
+		EnvWriters: []EnvWriter{envWriter},
+	})
+
+	ep.writeEnvFiles(StateTransition{
+		To: StateSnapshot{
+			PublicIPv4:    net.ParseIP("1.2.3.4"),
+			PublicIPv4TCP: net.ParseIP("1.2.3.4"),
+			PublicIPv4DNS: net.ParseIP("5.6.7.8"),
+			Timestamp:     time.Now(),
+		},
+		ChangedFields: []string{"ipv4_dns"},
+	})
+
+	content, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("Failed to read env file: %v", err)
+	}
+	for _, want := range []string{
+		`export OVERSEER_PUBLIC_IPV4="1.2.3.4"`,
+		`export OVERSEER_PUBLIC_IPV4_TCP="1.2.3.4"`,
+		`export OVERSEER_PUBLIC_IPV4_DNS="5.6.7.8"`,
+	} {
+		if !strings.Contains(string(content), want) {
+			t.Errorf("expected env file to contain %q, got:\n%s", want, content)
+		}
 	}
 }
 

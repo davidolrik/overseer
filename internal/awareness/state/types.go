@@ -46,8 +46,17 @@ type StateSnapshot struct {
 	// OnlineSource identifies which sensor determined the online status
 	OnlineSource string
 
-	// PublicIPv4 is the detected public IPv4 address
+	// PublicIPv4 is the detected public IPv4 address, taken from the
+	// preferred detection source
 	PublicIPv4 net.IP
+
+	// PublicIPv4TCP is the public IPv4 address as the HTTP (TCP) source sees it
+	PublicIPv4TCP net.IP
+
+	// PublicIPv4DNS is the public IPv4 address as the DNS (UDP) source sees it.
+	// Differs from PublicIPv4TCP on networks that route TCP and UDP through
+	// different egress addresses
+	PublicIPv4DNS net.IP
 
 	// PublicIPv6 is the detected public IPv6 address
 	PublicIPv6 net.IP

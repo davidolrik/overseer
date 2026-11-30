@@ -173,6 +173,7 @@ func (d *Daemon) initStateOrchestrator() error {
 		EnvWriters:        envWriters,
 		TrackedEnvVars:    trackedVars,
 		PreferredIP:    core.Config.PreferredIP,
+		PublicIPSource: core.Config.PublicIPSource,
 		OnContextChange: func(from, to state.StateSnapshot, rule *state.Rule) {
 			d.handleNewContextChange(from, to, rule)
 		},
@@ -203,6 +204,16 @@ func (d *Daemon) initStateOrchestrator() error {
 		if err := RemoveSensorStateFile(); err != nil {
 			slog.Warn("Failed to remove sensor state file", "error", err)
 		}
+	}
+
+	// Seed the public IP probes with the service addresses remembered from
+	// the previous run, so a resolver that is slow to come up after a reboot
+	// or a network change does not delay the first TCP answer.
+	if hostCache, err := LoadHostCache(); err != nil {
+		slog.Warn("Failed to load host cache", "error", err)
+	} else if hostCache != nil {
+		slog.Debug("Restoring host cache", "families", len(hostCache.Hosts))
+		stateOrchestrator.RestoreHostCache(hostCache.Hosts)
 	}
 
 	stateOrchestrator.Start()
@@ -471,6 +482,9 @@ func GetStateOrchestrator() *state.Orchestrator {
 // stopStateOrchestrator stops the state orchestrator
 func stopStateOrchestrator() {
 	if stateOrchestrator != nil {
+		if err := SaveHostCache(); err != nil {
+			slog.Warn("Failed to save host cache", "error", err)
+		}
 		stateOrchestrator.Stop()
 		stateOrchestrator = nil
 	}

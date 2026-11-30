@@ -449,6 +449,61 @@ func TestGetContextStatus_WithOrchestrator(t *testing.T) {
 	}
 }
 
+// On a network where the HTTP services and the DNS resolvers see different
+// egress addresses, status lists both so the split is visible. When they
+// agree there is nothing to add and the sensor list stays as it was.
+func TestGetContextStatus_PerSourcePublicIPv4(t *testing.T) {
+	quietLogger(t)
+
+	tmpDir := t.TempDir()
+	oldConfig := core.Config
+	t.Cleanup(func() { core.Config = oldConfig })
+	core.Config = &core.Configuration{
+		ConfigPath: tmpDir,
+		Companion:  core.CompanionSettings{HistorySize: 50},
+		Locations:  map[string]*core.Location{},
+		Contexts:   []*core.ContextRule{},
+	}
+
+	old := stateOrchestrator
+	t.Cleanup(func() {
+		stopStateOrchestrator()
+		stateOrchestrator = old
+	})
+
+	d := New()
+	if err := d.initStateOrchestrator(); err != nil {
+		t.Fatalf("initStateOrchestrator failed: %v", err)
+	}
+
+	sensors := func(tcp, dns string) map[string]string {
+		now := time.Now().Format(time.RFC3339)
+		stateOrchestrator.RestoreSensorCache([]state.SensorCacheEntry{
+			{Sensor: "public_ipv4", Timestamp: now, IP: tcp},
+			{Sensor: "public_ipv4_tcp", Timestamp: now, IP: tcp},
+			{Sensor: "public_ipv4_dns", Timestamp: now, IP: dns},
+		})
+		status, ok := d.getContextStatus(10).Data.(ContextStatus)
+		if !ok {
+			t.Fatal("expected ContextStatus data")
+		}
+		return status.Sensors
+	}
+
+	split := sensors("203.0.113.1", "198.51.100.1")
+	if split["public_ipv4_tcp"] != "203.0.113.1" || split["public_ipv4_dns"] != "198.51.100.1" {
+		t.Errorf("expected both source addresses when they differ, got %v", split)
+	}
+
+	agreed := sensors("203.0.113.1", "203.0.113.1")
+	if _, ok := agreed["public_ipv4_tcp"]; ok {
+		t.Errorf("expected no per-source sensors when the sources agree, got %v", agreed)
+	}
+	if _, ok := agreed["public_ipv4_dns"]; ok {
+		t.Errorf("expected no per-source sensors when the sources agree, got %v", agreed)
+	}
+}
+
 func TestGetContextStatus_WithDatabase(t *testing.T) {
 	quietLogger(t)
 
