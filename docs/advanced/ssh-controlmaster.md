@@ -107,7 +107,15 @@ Overseer handles this up-front before each connect attempt:
 
 - **Interactive `overseer connect <alias>` / `overseer reconnect <alias>` (stdin is a terminal):** overseer refuses to touch the foreign master and shows a process tree identifying who owns it. Close that session (or run `ssh -O exit <alias>`) and retry. This protects any live session you're still using.
 - **With `--force` / `-F`:** overseer runs `ssh -O exit <alias>` first, tearing down the foreign master, then proceeds. Use this when you know the lingering master isn't in use.
-- **Non-interactive (scripts, cron, auto-connect from context changes):** overseer automatically uses `--force` — there's no user to resolve the conflict, and auto-connect is expected to succeed on its own.
+- **Non-interactive (scripts, cron, auto-connect from context changes, automatic reconnects):** overseer automatically uses `--force` — there's no user to resolve the conflict, and auto-connect is expected to succeed on its own.
+
+Evicting a master is a race. The clients that were multiplexed through it lose their connection and reconnect on their own, and ssh only claims the control socket after it has authenticated, so one of them can become the new master before overseer's ssh does. Overseer evicts immediately before spawning its ssh to keep that window short, and when it still loses — its ssh either fails to bind the forwards or ends up as a slave of the new master — it evicts again and retries, up to three times, before reporting the failure. The daemon log shows each round:
+
+```log
+WRN Tunnel 'gate' lost its ControlMaster to pid 7279 while connecting (...); evicting it and retrying (attempt 2/3)...
+```
+
+This is common for a jump host with `DynamicForward` in its `Host` block, because every reconnecting client tries to bind the same port. See [forwards only on the overseer tunnel](/advanced/dynamic-tunnels#forwards-only-on-the-overseer-tunnel) for keeping the forwards on overseer's process.
 
 ## Troubleshooting
 

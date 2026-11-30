@@ -56,6 +56,15 @@ WRN Port 5432 is in use, but overseer could not identify the owning process
 
 Run the suggested `lsof` command to find the holder.
 
+**The holder is an ssh ControlMaster for the same host.** A tree ending in
+`ssh: ~/.ssh/sockets/… [mux]` means another ssh to the same alias became the
+ControlMaster and bound the forwards from your `Host` block before overseer
+did, typically a ProxyJump client reconnecting after the tunnel dropped.
+Overseer evicts such a master and retries on its own (see
+[conflicts with other SSH masters](/advanced/ssh-controlmaster#conflicts-with-other-ssh-masters)).
+To stop it recurring, keep the forwards on overseer's process only, as shown in
+[forwards only on the overseer tunnel](/advanced/dynamic-tunnels#forwards-only-on-the-overseer-tunnel).
+
 ## Why overseer insists on owning the port
 
 Overseer sets `ExitOnForwardFailure=yes` deliberately. Without it, SSH would

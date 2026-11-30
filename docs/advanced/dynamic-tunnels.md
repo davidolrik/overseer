@@ -114,6 +114,57 @@ Match host * exec "[[ $OVERSEER_CONTEXT = untrusted ]]"
     ProxyCommand nc -X 5 -x localhost:1080 %h %p
 ```
 
+### Forwards Only on the Overseer Tunnel
+
+A `LocalForward` or `DynamicForward` in a `Host` block applies to **every** ssh
+process that uses that alias: your interactive sessions, scripts, and the
+`ssh -W` hops of other hosts that `ProxyJump` through it. With
+[ControlMaster](/advanced/ssh-controlmaster), whichever of those connects first
+becomes the master and binds the port. When the overseer tunnel drops and a
+waiting client reconnects before overseer does, that client takes the port and
+overseer has to evict it to get the tunnel back.
+
+Keep the forwards on overseer's process alone. Overseer tags the ssh it spawns
+for a tunnel with `-o overseer-daemon=<id>` (the marker it also uses to find
+and adopt its own ssh processes after a restart). `Match exec` runs with the
+ssh process as its parent, so the rule can read that tag from the parent's
+command line:
+
+```ssh-config
+# Forwards belong to overseer's tunnel process only
+Match host gate exec "ps -o args= -p $PPID | grep -q overseer-daemon="
+    DynamicForward 25000
+    LocalForward 5432 db.internal:5432
+
+Host gate
+    HostName gate.example.com
+    ControlMaster auto
+    ControlPath ~/.ssh/sockets/%C
+```
+
+No overseer configuration is needed; the tag is on every tunnel process,
+including reconnects. ProxyJump hops are separate ssh processes that ssh
+starts without the `-o` options of their parent, so a tunnel `db` with
+`ProxyJump gate` runs its `ssh -W … gate` hop untagged and does not bind the
+forwards either.
+
+Everything else keeps working as before:
+
+- `ssh gate`, `scp`, and ProxyJump hops multiplex over overseer's master and use
+  the ports it bound.
+- When overseer is not connected, `ssh gate` still works, only without the
+  forwards. A later `overseer connect gate` evicts that plain master and takes
+  over (see [conflicts with other SSH masters](/advanced/ssh-controlmaster#conflicts-with-other-ssh-masters)).
+
+Check what a given invocation would get with `ssh -G`, which evaluates
+`Match exec` without connecting:
+
+```sh
+ssh -G gate | grep -i forward                                        # plain: no forwards
+ssh -G -o IgnoreUnknown=overseer-daemon -o overseer-daemon=x gate \
+    | grep -i forward                                                # tagged like overseer: forwards
+```
+
 ## File-Based Toggles
 
 For situations where you want manual control alongside automatic context:
