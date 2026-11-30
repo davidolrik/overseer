@@ -88,22 +88,41 @@ This installs to your `$GOPATH/bin` directory (usually `~/go/bin`). Make sure it
 
 ## Manual Download {#manual}
 
-Download a precompiled binary from the [GitHub releases page](https://github.com/davidolrik/overseer/releases/latest), extract it, and move it to a directory in your `PATH`:
+Every release on the [GitHub releases page](https://github.com/davidolrik/overseer/releases/latest)
+ships the files below.
+
+### macOS disk image
+
+`overseer_Darwin_universal.dmg` holds one `Overseer.app` that runs on both
+Apple Silicon and Intel. Open the image, drag `Overseer.app` to the
+`Applications` link next to it, then put the command on your `PATH`:
+
+```sh
+ln -s /Applications/Overseer.app/Contents/MacOS/overseer /usr/local/bin/overseer
+```
+
+The image and the app are notarized, so macOS opens them without complaint.
+
+### Archives
+
+The macOS archives contain `Overseer.app` plus `bin/overseer`, a symlink into
+it; the Linux archives contain the `overseer` executable. Extract one and add
+its `bin` directory (macOS) or the executable (Linux) to your `PATH`:
 
 ```sh
 # Example for macOS (Apple Silicon)
-curl -L https://github.com/davidolrik/overseer/releases/latest/download/overseer_darwin_arm64.tar.gz | tar xz
-sudo mv overseer /usr/local/bin/
+mkdir -p ~/.local/overseer
+curl -L https://github.com/davidolrik/overseer/releases/latest/download/overseer_Darwin_arm64.tar.gz | tar xz -C ~/.local/overseer
+ln -s ~/.local/overseer/bin/overseer ~/.local/bin/overseer
 ```
 
-### Available Binaries
-
-| Binary | Platform |
-|--------|----------|
-| `overseer_darwin_arm64.tar.gz` | macOS (Apple Silicon) |
-| `overseer_darwin_amd64.tar.gz` | macOS (Intel) |
-| `overseer_linux_arm64.tar.gz` | Linux (ARM64) |
-| `overseer_linux_amd64.tar.gz` | Linux (x86_64) |
+| File | Platform |
+|------|----------|
+| `overseer_Darwin_universal.dmg` | macOS (Apple Silicon and Intel), drag-and-drop install |
+| `overseer_Darwin_arm64.tar.gz` | macOS (Apple Silicon) |
+| `overseer_Darwin_x86_64.tar.gz` | macOS (Intel) |
+| `overseer_Linux_arm64.tar.gz` | Linux (ARM64) |
+| `overseer_Linux_x86_64.tar.gz` | Linux (x86_64) |
 
 ## Verify Installation
 

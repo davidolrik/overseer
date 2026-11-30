@@ -43,7 +43,9 @@ run = [
   # executable mapped, and macOS kills any new exec of a file whose content no
   # longer matches the code signature it cached for that inode. The previous
   # bundle is kept as Overseer.app.old until the next install for the same reason.
-  "mkdir -p .host/bin && rm -rf .host/Overseer.app.new .host/Overseer.app.old && cp -R dist/app-darwin-*/Overseer.app .host/Overseer.app.new",
+  # The single-target build still assembles the universal bundle next to the
+  # native one, so name the native one rather than globbing.
+  "mkdir -p .host/bin && rm -rf .host/Overseer.app.new .host/Overseer.app.old && cp -R \"dist/app-darwin-$(uname -m | sed s/x86_64/amd64/)/Overseer.app\" .host/Overseer.app.new",
   "if [ -d .host/Overseer.app ]; then mv .host/Overseer.app .host/Overseer.app.old; fi; mv .host/Overseer.app.new .host/Overseer.app",
   "ln -sfn ../Overseer.app/Contents/MacOS/overseer .host/bin/overseer",
   "mise link --force 'github:davidolrik/overseer@host' '{{ config_root }}/.host'",

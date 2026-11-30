@@ -69,6 +69,22 @@ builds:
         # where the darwin archive below picks up the non-executable parts.
         - packaging/macos/bundle.sh "{{ .Path }}" "{{ .Version }}" "{{ .Major }}.{{ .Minor }}.{{ .Patch }}" "{{ .Os }}" "{{ .Arch }}" "{{ .IsSnapshot }}"
 
+# One Overseer.app for both architectures, shipped as a disk image for people
+# who install by hand. Homebrew and mise keep using the per-architecture
+# archives, so the per-architecture builds are kept (replace: false) and the
+# universal build gets its own id that no archive lists.
+universal_binaries:
+  - id: darwin-universal
+    ids: [darwin-amd64, darwin-arm64]
+    replace: false
+    hooks:
+      post:
+        # lipo leaves a bare executable; put it in the bundle layout bundle.sh
+        # expects, then build the bundle and the image from it.
+        - sh -c 'mkdir -p dist/universal/Overseer.app/Contents/MacOS && cp "{{ .Path }}" dist/universal/Overseer.app/Contents/MacOS/overseer'
+        - packaging/macos/bundle.sh dist/universal/Overseer.app/Contents/MacOS/overseer "{{ .Version }}" "{{ .Major }}.{{ .Minor }}.{{ .Patch }}" darwin universal "{{ .IsSnapshot }}"
+        - packaging/macos/dmg.sh dist/app-darwin-universal/Overseer.app dist/overseer_Darwin_universal.dmg "{{ .IsSnapshot }}"
+
 archives:
   - id: linux
     ids: [linux]
@@ -208,3 +224,7 @@ release:
   github:
     owner: davidolrik
     name: overseer
+  # The disk image is produced by the universal build's hooks rather than by
+  # an archive, so it has to be named here to be uploaded with the release.
+  extra_files:
+    - glob: ./dist/overseer_Darwin_universal.dmg
