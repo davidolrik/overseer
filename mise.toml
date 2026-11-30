@@ -61,6 +61,9 @@ run = [
 
 [tasks."host:uninstall"]
 description = "🏠 Go back to the released overseer on this host"
+# A release made today is still the one to go back to; mise would otherwise
+# hide it behind its minimum release age.
+env = { MISE_MINIMUM_RELEASE_AGE = "0" }
 run = [
   "mise use -g 'github:davidolrik/overseer@latest'",
   # Release installs have the same layout as .host/: the executable lives in
