@@ -66,6 +66,13 @@ description = "🏠 Go back to the released overseer on this host"
 env = { MISE_MINIMUM_RELEASE_AGE = "0" }
 run = [
   "mise use -g 'github:davidolrik/overseer@latest'",
+  # Drop the linked "host" version from mise as well. While that link exists
+  # mise resolves overseer to the newest installed release instead of the one
+  # in the global lockfile, so a lockfile bump is silently ignored. Only the
+  # symlink in mise's install directory goes; .host/ itself stays, since a
+  # daemon started from it may still be running until the reload below. The
+  # command warns and exits 0 when the link is already gone.
+  "mise uninstall 'github:davidolrik/overseer@host'",
   # Release installs have the same layout as .host/: the executable lives in
   # the bundle, reached through bin/overseer. The login service runs the daemon
   # through ~/.config/overseer/bin/overseer, a link that a reload from an
