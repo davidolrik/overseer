@@ -614,7 +614,21 @@ func (o *Orchestrator) GetSensorCache() []SensorCacheEntry {
 }
 
 // RestoreSensorCache restores a previously saved sensor cache
-// This should be called before Start() to preserve state across restarts
+// This should be called before Start() to preserve state across restarts.
+//
+// A restore sets the state directly and emits no transition, so the env
+// files are written here for the restored state. Nothing else would write
+// them until the network changes, and the tunnel readiness gate reads the
+// IPv4 recorded by that write.
 func (o *Orchestrator) RestoreSensorCache(entries []SensorCacheEntry) {
 	o.manager.RestoreSensorCache(entries)
+	if len(entries) == 0 || !o.HasEnvWriters() {
+		return
+	}
+	restored := o.manager.GetCurrentState()
+	o.effects.writeEnvFiles(StateTransition{
+		From:    restored,
+		To:      restored,
+		Trigger: "restore",
+	})
 }

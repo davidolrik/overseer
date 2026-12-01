@@ -4,6 +4,8 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -653,5 +655,57 @@ func TestOrchestrator_HostCacheRoundTrip(t *testing.T) {
 	}
 	if o.ipv4Probe.HostCache()["ipservice.test"][0].String() != "203.0.113.1" {
 		t.Error("expected the ip4 entry to land in the IPv4 probe")
+	}
+}
+
+// A hot reload restores the sensor cache without emitting a transition, so
+// nothing else would write the env files or record the written IPv4. The
+// tunnel readiness gate reads that record, and a fresh daemon that never
+// writes leaves it empty until the network next changes.
+func TestOrchestrator_RestoreSensorCache_WritesEnvFiles(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.Level(99)}))
+
+	envPath := filepath.Join(t.TempDir(), "overseer.env")
+	writer, err := NewDotenvWriter(envPath)
+	if err != nil {
+		t.Fatalf("NewDotenvWriter() error: %v", err)
+	}
+
+	o := NewOrchestrator(OrchestratorConfig{
+		Logger:     logger,
+		EnvWriters: []EnvWriter{writer},
+	})
+
+	online := true
+	o.RestoreSensorCache([]SensorCacheEntry{
+		{Sensor: "tcp", Timestamp: time.Now().Format(time.RFC3339Nano), Online: &online},
+		{Sensor: "public_ipv4", Timestamp: time.Now().Format(time.RFC3339Nano), IP: "1.2.3.4", Value: "1.2.3.4"},
+	})
+
+	if got := o.LastWrittenPublicIPv4(); got != "1.2.3.4" {
+		t.Errorf("expected restored IPv4 to be recorded as written, got %q", got)
+	}
+
+	content, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("expected env file to be written on restore: %v", err)
+	}
+	if !strings.Contains(string(content), `OVERSEER_PUBLIC_IPV4="1.2.3.4"`) {
+		t.Errorf("expected env file to carry the restored IPv4, got:\n%s", content)
+	}
+}
+
+// Without env writers there is nothing to write, and a restore must not
+// pretend otherwise.
+func TestOrchestrator_RestoreSensorCache_NoEnvWriters(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.Level(99)}))
+
+	o := NewOrchestrator(OrchestratorConfig{Logger: logger})
+	o.RestoreSensorCache([]SensorCacheEntry{
+		{Sensor: "public_ipv4", Timestamp: time.Now().Format(time.RFC3339Nano), IP: "1.2.3.4", Value: "1.2.3.4"},
+	})
+
+	if got := o.LastWrittenPublicIPv4(); got != "" {
+		t.Errorf("expected no written IPv4 without env writers, got %q", got)
 	}
 }
