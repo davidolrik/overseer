@@ -111,15 +111,26 @@ func evictMuxMaster(alias, sshConfigFile string) {
 // emits it through the same send channel that port_conflict.go uses. The
 // message shape mirrors reportConnectFailure so the interactive UX stays
 // consistent across conflict types.
+//
+// The conflict and its process tree also go to the daemon log and the
+// user-facing log (`overseer logs`): the usual next step is a forced connect,
+// which evicts the master, and after that the log is the only record of which
+// process held the alias.
 func reportMuxConflict(alias string, masterPid int, send func(message, status string)) {
+	emit := func(message string) {
+		send(message, "ERROR")
+		slog.Error(message)
+		emitToUserLog(message, "ERROR")
+	}
+
 	pidStr := fmt.Sprintf("%s%d%s", colorBrightRed, masterPid, colorReset)
-	send(fmt.Sprintf("Tunnel '%s' failed to connect: an SSH ControlMaster is already running (pid %s)",
-		alias, pidStr), "ERROR")
+	emit(fmt.Sprintf("Tunnel '%s' failed to connect: an SSH ControlMaster is already running (pid %s)",
+		alias, pidStr))
 
 	chain, _ := portdiag.WalkAncestors(int32(masterPid))
 	header := fmt.Sprintf("SSH ControlMaster for %q is held by the following process tree:", alias)
 	for _, line := range portdiag.FormatConflictTree(header, chain, int32(masterPid)) {
-		send(line, "ERROR")
+		emit(line)
 	}
 
 	send(fmt.Sprintf("Close the running session or retry with `overseer connect %s --force` to evict it.",

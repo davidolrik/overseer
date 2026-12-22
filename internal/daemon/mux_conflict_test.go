@@ -1,6 +1,9 @@
 package daemon
 
 import (
+	"log/slog"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -82,3 +85,43 @@ type fakeExitErr struct{ msg string }
 func (e *fakeExitErr) Error() string { return e.msg }
 
 func stderrErr(msg string) error { return &fakeExitErr{msg: msg} }
+
+// A mux conflict is reported to the client that asked for the connect, and
+// also recorded in the daemon log: by the time anyone investigates, a forced
+// connect has usually evicted the master and its process tree is gone.
+func TestReportMuxConflict_LogsConflictAndProcessTree(t *testing.T) {
+	logs := recordLogs(t)
+
+	var sent []string
+	reportMuxConflict("mux-alias", os.Getpid(), func(message, status string) {
+		sent = append(sent, message)
+	})
+
+	if len(sent) == 0 {
+		t.Fatal("expected the conflict to be sent to the client")
+	}
+
+	wanted := []string{
+		"Tunnel 'mux-alias' failed to connect: an SSH ControlMaster is already running",
+		`SSH ControlMaster for "mux-alias" is held by the following process tree:`,
+	}
+	for _, want := range wanted {
+		found := false
+		for _, r := range logs.Records() {
+			if strings.Contains(r.Message, want) {
+				found = true
+				if r.Level != slog.LevelError {
+					t.Errorf("expected %q to be logged as an error, got %v", want, r.Level)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("expected the daemon log to contain %q", want)
+		}
+	}
+
+	// The process tree itself: one line per process, including this test.
+	if got := len(logs.Records()); got < 3 {
+		t.Errorf("expected the headline, the tree header and at least one process line, got %d log records", got)
+	}
+}
