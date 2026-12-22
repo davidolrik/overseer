@@ -88,6 +88,14 @@ type Tunnel struct {
 	ControlPath         string      // This tunnel's ControlMaster socket path (from ssh -G), used to recognise hops of other tunnels that reuse it
 }
 
+// awaitingRetry reports whether this entry stands for an automatic connect
+// that failed and is waiting to be tried again (see autoConnectTunnel). Such
+// a tunnel has no ssh process: the entry exists so that the status shows the
+// pending retry, and so that a disconnect or a retry reset reaches it.
+func (t Tunnel) awaitingRetry() bool {
+	return t.State == StateReconnecting && t.Cmd == nil && t.Pid == 0
+}
+
 // HopAuth records how one hop in a tunnel's connection chain authenticated,
 // parsed from SSH's verbose output. With ProxyJump the child ssh processes
 // inherit -v, so every hop reports its authentication, jump hosts first.
@@ -756,6 +764,13 @@ func (d *Daemon) startTunnelStreaming(alias string, cliEnv map[string]string, st
 		return response
 	}
 
+	// A tunnel that is waiting to retry a failed automatic connect has no
+	// process, so there is nothing in flight to coalesce with: this connect
+	// is its next attempt.
+	if existingTunnel, exists := d.tunnels[alias]; exists && existingTunnel.awaitingRetry() {
+		delete(d.tunnels, alias)
+	}
+
 	if existingTunnel, exists := d.tunnels[alias]; exists {
 		switch {
 		case existingTunnel.State == StateConnecting || existingTunnel.State == StateReconnecting:
@@ -1192,16 +1207,43 @@ const deferredConnectPollInterval = time.Second
 // There is deliberately no timeout: the wait ends when the address settles,
 // when the tunnel appears by another path, when the context that asked for
 // the connect has moved on (that change has its own handler), or when the
-// daemon stops.
+// daemon stops. A connect that fails is retried, see autoConnectTunnel.
 func (d *Daemon) startTunnelWhenIPReady(alias, ctx string) {
 	slog.Info("Deferring tunnel until public IP is stable", "alias", alias, "context", ctx)
+	d.autoConnectTunnel(alias, ctx, false)
+}
 
+// autoConnectTunnel brings up a tunnel on behalf of the context that asked
+// for it, and keeps at it when the connect fails (the host may be rebooting,
+// or the network not quite there yet): a failed attempt is retried with the
+// same backoff and retry budget as a tunnel that dropped, see monitorTunnel.
+// Without this a single failed attempt would leave the tunnel down until the
+// next context change, and any other ssh client free to become ControlMaster
+// for the alias in the meantime.
+//
+// While it waits to retry, the tunnel is listed as reconnecting (see
+// scheduleAutoConnectRetry). retryScheduled tells it that the caller has
+// already made an attempt that failed and scheduled the retry.
+//
+// Before every attempt it waits for the public IP to be stable and for the
+// machine to be online. It stops when the tunnel is started or stopped by
+// another path, when the context has moved on, or when the daemon stops.
+func (d *Daemon) autoConnectTunnel(alias, ctx string, retryScheduled bool) {
 	for {
-		// Abort if tunnel was started/stopped by another path while we waited
 		d.mu.Lock()
-		_, exists := d.tunnels[alias]
+		tunnel, exists := d.tunnels[alias]
 		d.mu.Unlock()
-		if exists {
+
+		if retryScheduled {
+			// The entry is ours only while it is still waiting to retry: a
+			// disconnect removes it, and a connect by another path replaces it.
+			if !exists || !tunnel.awaitingRetry() {
+				slog.Info("Tunnel was stopped or started by another path, aborting automatic connect",
+					"alias", alias)
+				return
+			}
+		} else if exists {
+			// Abort if tunnel was started/stopped by another path while we waited
 			slog.Debug("Tunnel appeared while waiting for IP, aborting deferred connect",
 				"alias", alias)
 			return
@@ -1210,26 +1252,144 @@ func (d *Daemon) startTunnelWhenIPReady(alias, ctx string) {
 		if current, _ := d.getContextStatusNew(); current != ctx {
 			slog.Info("Context changed while waiting for IP, aborting deferred connect",
 				"alias", alias, "requested_by", ctx, "current", current)
+			if retryScheduled {
+				d.mu.Lock()
+				if t, exists := d.tunnels[alias]; exists && t.awaitingRetry() {
+					delete(d.tunnels, alias)
+				}
+				d.mu.Unlock()
+			}
 			return
 		}
 
-		if d.isPublicIPStable() {
+		// An attempt made while offline is doomed and would only use up the
+		// retry budget, so being offline is waited out like an unstable IP.
+		orch := GetStateOrchestrator()
+		online := orch == nil || orch.IsOnline()
+		due := !retryScheduled || !time.Now().Before(tunnel.NextRetryTime)
+
+		if due && online && d.isPublicIPStable() {
 			slog.Info("Public IP now stable, starting deferred tunnel", "alias", alias)
 			resp := d.startTunnel(alias, nil)
+			failed := false
 			for _, msg := range resp.Messages {
 				if msg.Status == "ERROR" {
+					failed = true
 					slog.Error("Deferred tunnel failed to start",
 						"alias", alias, "error", msg.Message)
 				}
 			}
-			return
+			if !failed {
+				return
+			}
+
+			// The retry count lives in the tunnel entry so that resetting
+			// the retries gives a waiting tunnel a fresh budget too.
+			retryCount, downSince := 0, time.Now()
+			if retryScheduled {
+				retryCount, downSince = tunnel.RetryCount, tunnel.DisconnectedTime
+			}
+			if !d.scheduleAutoConnectRetry(alias, retryCount, downSince) {
+				return
+			}
+			retryScheduled = true
+			continue
+		}
+
+		// Wake up for the retry when it is due, and otherwise often enough
+		// to notice the address settling or the tunnel being taken away.
+		wait := deferredConnectPollInterval
+		if retryScheduled {
+			if untilRetry := time.Until(tunnel.NextRetryTime); untilRetry > 0 && untilRetry < wait {
+				wait = untilRetry
+			}
 		}
 
 		select {
 		case <-d.ctx.Done():
 			slog.Debug("Daemon stopping, aborting deferred connect", "alias", alias)
 			return
+		case <-time.After(wait):
+		}
+	}
+}
+
+// scheduleAutoConnectRetry is called when an automatic connect has failed. It
+// decides whether the tunnel gets another attempt, by the same rules as a
+// tunnel that dropped (auto-reconnect enabled, retry budget not used up), and
+// if so lists the tunnel as reconnecting with the time of its next attempt.
+// retryCount is the number of retries already made, downSince the time of the
+// first failure. Returns false when no retry is to be made.
+func (d *Daemon) scheduleAutoConnectRetry(alias string, retryCount int, downSince time.Time) bool {
+	maxRetries := core.Config.SSH.MaxRetries
+
+	if !core.Config.SSH.ReconnectEnabled {
+		slog.Info(fmt.Sprintf("Tunnel '%s' auto-reconnect disabled. Not reconnecting.", alias))
+		return false
+	}
+	if retryCount >= maxRetries {
+		slog.Info(fmt.Sprintf("Tunnel '%s' exceeded max retry attempts (%d). Giving up.", alias, maxRetries))
+		if d.database != nil {
+			details := fmt.Sprintf("Max retries (%d) exceeded", maxRetries)
+			if err := d.database.LogTunnelEvent(alias, "max_retries_exceeded", details); err != nil {
+				slog.Error("Failed to log max retries exceeded", "error", err)
+			}
+		}
+		return false
+	}
+
+	backoff := calculateBackoff(retryCount)
+	retryCount++
+	now := time.Now()
+
+	d.mu.Lock()
+	if _, exists := d.tunnels[alias]; exists {
+		// Another path connected the tunnel in the meantime.
+		d.mu.Unlock()
+		return false
+	}
+	d.tunnels[alias] = Tunnel{
+		Hostname:         alias,
+		StartDate:        downSince,
+		DisconnectedTime: downSince,
+		RetryCount:       retryCount,
+		LastRetryTime:    now,
+		AutoReconnect:    true,
+		State:            StateReconnecting,
+		NextRetryTime:    now.Add(backoff),
+	}
+	d.mu.Unlock()
+
+	slog.Info(fmt.Sprintf("Tunnel '%s' will reconnect in %v (attempt %d/%d)",
+		alias, backoff, retryCount, maxRetries))
+	return true
+}
+
+// waitUntilOnline holds a tunnel monitor while the machine is offline. It
+// returns true once the machine is online again and the public IP is stable
+// (the SSH Match rules depend on it), so the monitor can go on to reconnect.
+// It returns false when the monitor has nothing left to do: the tunnel was
+// stopped or replaced meanwhile (stillOurs is given the current entry and
+// tells whether it is the one being monitored), or the daemon is stopping.
+// Must be called without d.mu held.
+func (d *Daemon) waitUntilOnline(alias string, stillOurs func(Tunnel) bool) bool {
+	for {
+		select {
+		case <-d.ctx.Done():
+			return false
 		case <-time.After(deferredConnectPollInterval):
+		}
+
+		d.mu.Lock()
+		tunnel, exists := d.tunnels[alias]
+		d.mu.Unlock()
+		if !exists || !stillOurs(tunnel) {
+			return false
+		}
+
+		if d.checkOnlineStatus() && d.isPublicIPStable() {
+			slog.Info(fmt.Sprintf("Tunnel '%s' back online, resuming reconnection", alias))
+			return true
 		}
 	}
 }
@@ -1345,14 +1505,23 @@ monitor:
 			}
 		}
 
-		// Check if we're online before attempting reconnection
-		// If offline, just skip reconnect but don't change tunnel state
-		// The SSH connection might still be alive despite brief offline periods
+		// Check if we're online before attempting reconnection. An attempt
+		// made while offline is doomed and would only use up the retry
+		// budget, so the tunnel stays listed as disconnected and this monitor
+		// waits until the machine is back online.
 		isOnline := d.checkOnlineStatus()
 		if !isOnline {
 			slog.Info(fmt.Sprintf("Tunnel '%s' not reconnecting - currently offline (will retry when back online)", alias))
 			d.mu.Unlock()
-			return
+			if !d.waitUntilOnline(alias, func(t Tunnel) bool { return t.Cmd == cmd }) {
+				return
+			}
+			d.mu.Lock()
+			tunnel, exists = d.tunnels[alias]
+			if !exists || tunnel.Cmd != cmd {
+				d.mu.Unlock()
+				return
+			}
 		}
 
 		// Calculate backoff delay
@@ -1400,11 +1569,19 @@ monitor:
 		}
 
 		// Check again if we're still online (might have gone offline during backoff)
-		// If offline, just skip this reconnect attempt but don't change state
+		// If offline, hold this reconnect attempt until the machine is back online
 		if !d.checkOnlineStatus() {
-			slog.Info(fmt.Sprintf("Tunnel '%s' reconnection cancelled - went offline during backoff", alias))
+			slog.Info(fmt.Sprintf("Tunnel '%s' reconnection on hold - went offline during backoff (will retry when back online)", alias))
 			d.mu.Unlock()
-			return
+			if !d.waitUntilOnline(alias, func(t Tunnel) bool { return t.Cmd == cmd }) {
+				return
+			}
+			d.mu.Lock()
+			tunnel, exists = d.tunnels[alias]
+			if !exists || tunnel.Cmd != cmd {
+				d.mu.Unlock()
+				return
+			}
 		}
 
 		// Check if a password is stored for this alias
@@ -2096,6 +2273,9 @@ func (d *Daemon) stopTunnel(alias string, forReconnect bool) Response {
 		} else {
 			killErr = gracefulTerminate(process, gracefulTimeout, alias)
 		}
+	} else if tunnel.awaitingRetry() {
+		// Waiting to retry a failed automatic connect: there is no process
+		// to terminate, and removing the entry below cancels the retry.
 	} else {
 		killErr = fmt.Errorf("tunnel has no process reference")
 	}
@@ -3319,13 +3499,23 @@ func (d *Daemon) monitorAdoptedTunnel(alias string, pid int) {
 						return
 					}
 
-					// Check if we're online before attempting reconnection
+					// Check if we're online before attempting reconnection.
+					// While offline the tunnel stays listed as disconnected
+					// and this monitor waits until the machine is back online.
 					isOnline := d.checkOnlineStatus()
 					if !isOnline {
-						slog.Info("Adopted tunnel not reconnecting - currently offline",
+						slog.Info("Adopted tunnel not reconnecting - currently offline (will retry when back online)",
 							"alias", alias)
 						d.mu.Unlock()
-						return
+						if !d.waitUntilOnline(alias, func(t Tunnel) bool { return t.Pid == pid }) {
+							return
+						}
+						d.mu.Lock()
+						tunnel, exists = d.tunnels[alias]
+						if !exists || tunnel.Pid != pid {
+							d.mu.Unlock()
+							return
+						}
 					}
 
 					// Calculate backoff delay
@@ -3372,12 +3562,21 @@ func (d *Daemon) monitorAdoptedTunnel(alias string, pid int) {
 						return
 					}
 
-					// Check if we're still online
+					// Check if we're still online, and if not hold this attempt
+					// until the machine is back online
 					if !d.checkOnlineStatus() {
-						slog.Info("Adopted tunnel reconnection cancelled - went offline during backoff",
+						slog.Info("Adopted tunnel reconnection on hold - went offline during backoff (will retry when back online)",
 							"alias", alias)
 						d.mu.Unlock()
-						return
+						if !d.waitUntilOnline(alias, func(t Tunnel) bool { return t.Pid == pid }) {
+							return
+						}
+						d.mu.Lock()
+						tunnel, exists = d.tunnels[alias]
+						if !exists || tunnel.Pid != pid {
+							d.mu.Unlock()
+							return
+						}
 					}
 
 					// Remove tunnel from map before calling startTunnel()

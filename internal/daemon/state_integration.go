@@ -317,13 +317,19 @@ func (d *Daemon) handleNewContextChange(from, to state.StateSnapshot, rule *stat
 			if shouldConnect {
 				if d.isPublicIPStable() {
 					resp := d.startTunnel(alias, nil) // Config environment is applied inside startTunnel
+					failed := false
 					for _, msg := range resp.Messages {
 						if msg.Status == "ERROR" {
+							failed = true
 							slog.Error("Failed to start tunnel during context change",
 								"tunnel", alias,
 								"context", to.Context,
 								"error", msg.Message)
 						}
+					}
+					if failed && d.scheduleAutoConnectRetry(alias, 0, time.Now()) {
+						// Retry in the background with the reconnect backoff
+						go d.autoConnectTunnel(alias, to.Context, true)
 					}
 				} else {
 					go d.startTunnelWhenIPReady(alias, to.Context)
